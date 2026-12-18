@@ -138,6 +138,7 @@ impl HinokiKey {
 }
 
 fn stage(name: &str) {
+    crate::plonk::hinoki::probe(name);
     if std::env::var_os("HALO2_FULL_BITZ_TRACE").is_some() {
         let ns = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

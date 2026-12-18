@@ -39,7 +39,10 @@ impl HinokiKey {
         let mut cs = ConstraintSystem::default();
         let config = C::configure(&mut cs);
         let data = assemble(k, cs, config, circuit).map_err(debug_error)?;
+        crate::plonk::hinoki::probe("key assemble");
         let relation = Relation::compile_binary(&data, instance_shape, binary, true, Some(rows))?;
+        drop(data);
+        crate::plonk::hinoki::probe("key relation");
         Self::from_relation(relation, domain, profile)
     }
 
@@ -50,8 +53,10 @@ impl HinokiKey {
     ) -> Result<Self, String> {
         let shape = Self::witness_shape(relation.bits, profile)?;
         let pallas = masked_pallas::Layout::new(&relation);
+        crate::plonk::hinoki::probe("key pallas layout");
         let (bits, opening) = fp64_bit_sumcheck::Layout::with_opening(&relation, shape, pallas)?;
         let shape = opening.shape;
+        crate::plonk::hinoki::probe("key bit sumcheck and opening layouts");
         let binary_arity =
             (relation.binary.bits != 0).then(|| arity(relation.binary.products.len()));
         let binary_masks = BinaryMasks::new(opening, binary_arity);
@@ -59,9 +64,11 @@ impl HinokiKey {
         if profile.final_log != 0 && beep.final_log() != profile.final_log {
             return Err("invalid BEEP final message length".into());
         }
+        crate::plonk::hinoki::probe("key masks and BEEP policy");
         let digest = relation_digest(&relation);
         let advice_selection =
             AdviceSelection::new(relation.rows, relation.advice_len, relation.advice_cells());
+        crate::plonk::hinoki::probe("key advice selection");
         Ok(Self {
             relation,
             advice_selection,

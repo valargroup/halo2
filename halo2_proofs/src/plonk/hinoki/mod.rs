@@ -17,3 +17,13 @@ pub use circuit::layout::CellAddress;
 pub use circuit::synthesis::{advice_column_index, CircuitLayout};
 pub use instance::{InstanceShape, InstanceValue};
 pub use proof::{HinokiKey, HinokiProof, OpeningProfile};
+
+/// Called with a stage name at each prover and key-build stage, for memory probes.
+pub static STAGE_HOOK: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+
+/// Report a stage to [`STAGE_HOOK`], if one is set.
+pub(crate) fn probe(name: &str) {
+    if let Some(hook) = STAGE_HOOK.get() {
+        hook(name);
+    }
+}
