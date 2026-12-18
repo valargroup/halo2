@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(not(hinoki_device))]
 use crate::plonk::{keygen::assembly::Assembled, Any, Expression};
 use ff::{Field, PrimeField};
 use pasta_curves::pallas::Base as Fp;
@@ -339,6 +340,7 @@ impl CopyAliases {
 }
 
 impl Layout {
+    #[cfg(not(hinoki_device))]
     pub(super) fn compile(
         data: &Assembled<Fp>,
         instance: Option<&InstanceShape>,

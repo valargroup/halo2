@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
+#[cfg(not(hinoki_device))]
 use rand::{rngs::SysRng, TryRng};
 
 use super::commitment::{self, Code, Hash, NovelBasis, Oracle};
@@ -38,12 +39,20 @@ impl Binding {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(
+    any(feature = "device-key", hinoki_device),
+    derive(serde::Serialize, serde::Deserialize)
+)]
 struct Level {
     lanes_log: usize,
     inverse_rate_log: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(
+    any(feature = "device-key", hinoki_device),
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub(in crate::plonk::hinoki) struct Policy {
     packed_log: usize,
     levels: [Level; 2],
@@ -410,9 +419,15 @@ fn random_seed() -> Option<Hash> {
         *counter += 1;
         return Some(seed);
     }
-    let mut seed = [0; 32];
-    SysRng.try_fill_bytes(&mut seed).ok()?;
-    Some(seed)
+    // A device build proves only with fixed randomness.
+    #[cfg(hinoki_device)]
+    return None;
+    #[cfg(not(hinoki_device))]
+    {
+        let mut seed = [0; 32];
+        SysRng.try_fill_bytes(&mut seed).ok()?;
+        Some(seed)
+    }
 }
 
 fn random_stream() -> Option<blake3::OutputReader> {

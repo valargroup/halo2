@@ -9,6 +9,7 @@ pub(in crate::plonk::hinoki) use compact::CompactBinary;
 
 use pasta_curves::pallas::Base as Fp;
 
+#[cfg(not(hinoki_device))]
 use crate::plonk::Circuit;
 
 use super::{binary_field::F128, HinokiKey, HinokiProof};
@@ -144,6 +145,7 @@ impl std::fmt::Debug for DeviceKey {
     }
 }
 
+#[cfg(not(hinoki_device))]
 impl HinokiKey {
     /// Convert a compiled key into its device form.
     pub fn into_device(self) -> DeviceKey {
@@ -220,6 +222,7 @@ impl HinokiKey {
 
 impl DeviceKey {
     /// Prove as [`HinokiKey::prove_circuit_with_binary`] does, in small space.
+    #[cfg(not(hinoki_device))]
     pub fn prove_circuit_with_binary<C: Circuit<Fp>>(
         &self,
         circuit: &C,
@@ -232,5 +235,70 @@ impl DeviceKey {
             .prove_circuit_with_binary(circuit, instance, inputs);
         LOWMEM.with(|flag| flag.set(false));
         proof
+    }
+
+    /// The advice values the prover reads for this circuit, in the order it
+    /// reads them, so a device without the circuit's synthesizer can prove
+    /// from them with [`DeviceKey::prove_with_tape`].
+    #[cfg(not(hinoki_device))]
+    pub fn witness_tape<C: Circuit<Fp>>(
+        &self,
+        circuit: &C,
+        instance: &[&[Fp]],
+        inputs: &[bool],
+    ) -> Result<Vec<Fp>, String> {
+        let advice = self.key.circuit_advice(circuit, instance)?;
+        let tape = std::cell::RefCell::new(Vec::new());
+        self.key
+            .relation
+            .witness_from_advice(instance, inputs, |cell| {
+                let value = advice[self
+                    .key
+                    .advice_selection
+                    .rank(cell)
+                    .expect("compiled advice read")];
+                tape.borrow_mut().push(value);
+                value
+            })?;
+        Ok(tape.into_inner())
+    }
+
+    /// Prove from a [`DeviceKey::witness_tape`]. The proof is the one
+    /// [`DeviceKey::prove_circuit_with_binary`] makes with the same randomness.
+    pub fn prove_with_tape(
+        &self,
+        instance: &[&[Fp]],
+        inputs: &[bool],
+        tape: Vec<Fp>,
+    ) -> Result<HinokiProof, String> {
+        let next = std::cell::Cell::new(0);
+        LOWMEM.with(|flag| flag.set(true));
+        let proof = self.key.prove_with_advice(instance, inputs, move |_| {
+            let value = tape[next.get()];
+            next.set(next.get() + 1);
+            value
+        });
+        LOWMEM.with(|flag| flag.set(false));
+        proof
+    }
+
+    /// The key in the form [`DeviceKey::from_bytes`] reads, without the
+    /// transcript domain.
+    #[cfg(feature = "device-key")]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        postcard::to_allocvec(&self.key).expect("the key serializes")
+    }
+
+    /// The transcript domain the key's proofs bind.
+    pub fn domain(&self) -> &'static [u8] {
+        self.key.domain
+    }
+
+    /// Read a key [`DeviceKey::to_bytes`] wrote, with its transcript domain.
+    #[cfg(hinoki_device)]
+    pub fn from_bytes(bytes: &[u8], domain: &'static [u8]) -> Option<Self> {
+        let mut key: HinokiKey = postcard::from_bytes(bytes).ok()?;
+        key.domain = domain;
+        Some(Self { key })
     }
 }
