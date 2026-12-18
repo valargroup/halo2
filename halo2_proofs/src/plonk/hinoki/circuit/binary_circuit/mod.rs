@@ -184,6 +184,27 @@ pub struct BinaryCircuit {
 }
 
 impl BinaryCircuit {
+    /// Heap bytes held by each part of the binary circuit, as (part, entries, bytes).
+    pub(crate) fn memory_report(&self) -> Vec<(&'static str, usize, usize)> {
+        fn vb<T>(v: &Vec<T>) -> usize {
+            v.capacity() * core::mem::size_of::<T>()
+        }
+        vec![
+            ("binary gates", self.gates.len(), vb(&self.gates)),
+            ("binary products", self.products.len(), vb(&self.products)),
+            ("binary product_factors", self.product_factors.len(), vb(&self.product_factors)),
+            ("binary derived", self.derived.len(), vb(&self.derived)),
+            ("binary derivation_steps", self.derivation_steps.len(), vb(&self.derivation_steps)),
+            ("binary wire_offsets", self.wire_offsets.len(), vb(&self.wire_offsets)),
+            ("binary wide_wire_offsets", self.wide_wire_offsets.len(), self.wide_wire_offsets.capacity() * 24),
+            ("binary wide_spans", self.wide_spans.len(), vb(&self.wide_spans)),
+            ("binary inputs", self.inputs.len(), vb(&self.inputs)),
+            ("binary bindings", self.bindings.len(), vb(&self.bindings) + self.bindings.iter().map(|b| b.context.len()).sum::<usize>()),
+            ("binary additions", self.additions.len(), vb(&self.additions)),
+            ("binary projected_constants", self.projected_constants.iter().map(Vec::len).sum(), self.projected_constants.iter().map(vb).sum()),
+        ]
+    }
+
     fn project_constants(&self) -> [Vec<u64>; 3] {
         let mut derived = Vec::with_capacity(self.derived.len());
         let evaluate = |affine: &Affine, derived: &[bool]| {

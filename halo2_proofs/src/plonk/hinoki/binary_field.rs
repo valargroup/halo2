@@ -136,6 +136,7 @@ fn reduce_product([low, middle, high]: [u128; 3]) -> u128 {
 #[inline(always)]
 #[allow(unsafe_code)]
 fn product_parts(left: F128, right: F128) -> [u128; 3] {
+    super::CARRYLESS_MULS.fetch_add(3, core::sync::atomic::Ordering::Relaxed);
     use core::arch::aarch64::*;
     use std::mem::transmute;
 
@@ -163,6 +164,7 @@ fn product_parts(left: F128, right: F128) -> [u128; 3] {
 #[inline(always)]
 #[allow(unsafe_code)]
 fn reduce_product([low, middle, high]: [u128; 3]) -> u128 {
+    super::CARRYLESS_MULS.fetch_add(2, core::sync::atomic::Ordering::Relaxed);
     use core::arch::aarch64::*;
     use std::mem::transmute;
 
@@ -236,6 +238,7 @@ fn reduce(low: u128, high: u128) -> u128 {
 #[allow(unsafe_code)]
 #[inline(always)]
 fn carryless(a: u64, b: u64) -> u128 {
+    super::CARRYLESS_MULS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     // SAFETY: the aes target feature includes the AArch64 PMULL instruction.
     unsafe { core::arch::aarch64::vmull_p64(a, b) }
 }

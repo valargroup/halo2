@@ -114,6 +114,11 @@ impl HinokiKey {
         *h.finalize().as_bytes()
     }
 
+    /// Heap bytes held by each part of the compiled relation, as (part, entries, bytes), for memory probes.
+    pub fn memory_report(&self) -> Vec<(&'static str, usize, usize)> {
+        self.relation.memory_report()
+    }
+
     /// Check the shape and encoding of the public inputs for this circuit.
     pub fn accepts_instance(&self, instance: &[&[Fp]]) -> bool {
         self.relation.accepts_instance(instance)

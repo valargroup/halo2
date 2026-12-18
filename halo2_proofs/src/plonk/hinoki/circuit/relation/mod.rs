@@ -421,6 +421,51 @@ pub(crate) struct Relation {
     witness_selections: Vec<SelectionWitness>,
 }
 
+impl Relation {
+    /// Heap bytes held by each part of the relation, as (part, entries, bytes), for memory probes.
+    pub(crate) fn memory_report(&self) -> Vec<(&'static str, usize, usize)> {
+        use core::mem::{size_of, size_of_val};
+        fn vb<T>(v: &Vec<T>) -> usize {
+            v.capacity() * size_of::<T>()
+        }
+        let polys: usize = self
+            .witness_polys
+            .iter()
+            .map(|p| {
+                vb(&p.linear)
+                    + vb(&p.products)
+                    + p.products
+                        .iter()
+                        .map(|f| vb(&f.left) + vb(&f.right) + vb(&f.extra) + f.extra.iter().map(vb).sum::<usize>())
+                        .sum::<usize>()
+            })
+            .sum();
+        let mut tables = std::collections::BTreeSet::new();
+        let mut table_bytes = 0;
+        for s in &self.witness_selections {
+            if tables.insert(Arc::as_ptr(&s.table) as *const u8 as usize) {
+                table_bytes += size_of_val(&*s.table) + s.table.iter().map(vb).sum::<usize>();
+            }
+        }
+        let mut out = vec![
+            ("equations", self.equations.len(), vb(&self.equations)),
+            ("products", self.products.len(), vb(&self.products) + self.products.iter().map(|p| vb(&p.factors.extra)).sum::<usize>()),
+            ("terms", self.terms.len(), vb(&self.terms)),
+            ("coefficients", self.coefficients.len(), vb(&self.coefficients)),
+            ("bit_products", self.bit_products.len(), vb(&self.bit_products)),
+            ("selections", self.selections.len(), vb(&self.selections) + self.selections.iter().map(|s| vb(&s.rows) + size_of_val(&*s.coefficients)).sum::<usize>()),
+            ("slots", self.slots.len(), vb(&self.slots)),
+            ("public", self.public.len(), vb(&self.public)),
+            ("steps", self.steps.len(), vb(&self.steps)),
+            ("witness_polys", self.witness_polys.len(), vb(&self.witness_polys) + polys),
+            ("witness_selections", self.witness_selections.len(), vb(&self.witness_selections) + self.witness_selections.iter().map(|s| vb(&s.inputs) + vb(&s.selectors)).sum::<usize>()),
+            ("selection tables (shared)", tables.len(), table_bytes),
+        ];
+        out.extend(self.binary.memory_report());
+        out
+    }
+}
+
 struct Compiler {
     relation: Relation,
     widths: Vec<u8>,

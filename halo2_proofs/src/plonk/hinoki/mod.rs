@@ -18,6 +18,11 @@ pub use circuit::synthesis::{advice_column_index, CircuitLayout};
 pub use instance::{InstanceShape, InstanceValue};
 pub use proof::{HinokiKey, HinokiProof, OpeningProfile};
 
+/// 64-by-64-bit carryless multiplications, for operation counts.
+pub static CARRYLESS_MULS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 64-by-64-bit integer multiplications in fp64 and its extension, for operation counts.
+pub static INTEGER_MULS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Called with a stage name at each prover and key-build stage, for memory probes.
 pub static STAGE_HOOK: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
 

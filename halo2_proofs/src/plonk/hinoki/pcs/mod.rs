@@ -309,6 +309,7 @@ impl Opening<'_> {
         padded: &Packed,
         committed: &CommittedWitness,
     ) -> Option<PairedProof> {
+        crate::plonk::hinoki::probe("  opening: start");
         let mut reduction = self.exchange(FP64_REDUCTION_DOMAIN, Wire::new());
         let arithmetic = bitz::reduce(
             &mut reduction,
@@ -320,10 +321,12 @@ impl Opening<'_> {
                 masks: &committed.binary_masks,
             }),
         )?;
+        crate::plonk::hinoki::probe("  opening: BitZ reduction (folds, fingerprints, GKR)");
         let reduction = reduction.into_bytes();
         let mut opening = self.exchange("Halo2 BitZ ring switch v1", Wire::new());
         opening.transcript.absorb_slice(&reduction);
         let binary = self.masked_binary_claim(&mut opening, Some(&committed.binary_masks))?;
+        crate::plonk::hinoki::probe("  opening: masked binary claim");
         let claim = batch(&mut opening, arithmetic, binary);
         let (weights, target) = ring_switch::reduce_masked(
             &mut opening,
@@ -332,6 +335,7 @@ impl Opening<'_> {
             self.binary_masks,
             Some((padded, &committed.binary_masks)),
         )?;
+        crate::plonk::hinoki::probe("  opening: ring switch");
         let claim = PackedClaim {
             root: self.root.0,
             binding: self.binding,
@@ -340,6 +344,7 @@ impl Opening<'_> {
             target,
         };
         let proof = beep::prove(self.policy, claim, &committed.message, &committed.oracle)?;
+        crate::plonk::hinoki::probe("  opening: BEEP proof");
         let mut opening = opening.into_bytes();
         opening.extend_from_slice(&proof);
         Some(PairedProof { reduction, opening })

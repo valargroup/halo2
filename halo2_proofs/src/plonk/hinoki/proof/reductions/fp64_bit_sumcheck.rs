@@ -172,16 +172,21 @@ impl Layout {
         masks: &[[Fq2; 2]],
         transcript: &mut Blake3Transcript,
     ) -> Option<(Proof, Terminal)> {
+        crate::plonk::hinoki::probe("  bits: start");
         let digit_table: Vec<_> = pallas_weights.iter().copied().map(digits).collect();
+        crate::plonk::hinoki::probe("  bits: digit table");
         let clear = self.column_sums(&digit_table, witness);
+        crate::plonk::hinoki::probe("  bits: column sums");
         let mask = (1 << self.column_bits) - 1;
         let columns = std::array::from_fn(|i| clear[i] ^ (column_pads[i] & mask));
         let (weights, mixes) = self.projection(&digit_table, &columns, transcript)?;
+        crate::plonk::hinoki::probe("  bits: projection weights");
         let target = combine_columns(&clear, &mixes);
         let (rounds, point, [weight, _]) = self
             .chunks
             .prove(&weights, witness, target, transcript, masks)
             .ok()?;
+        crate::plonk::hinoki::probe("  bits: chunked sumcheck");
         let proof = Proof { columns, rounds };
         let value = proof.rounds.iter().zip(&point).fold(
             combine_columns(&proof.columns, &mixes),

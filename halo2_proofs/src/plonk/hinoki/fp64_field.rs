@@ -74,6 +74,7 @@ impl Mul for Fq {
     type Output = Self;
 
     fn mul(self, rhs: Self) -> Self {
+        super::INTEGER_MULS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         Self::from_integer(u128::from(self.0) * u128::from(rhs.0))
     }
 }
@@ -162,6 +163,7 @@ impl Mul for Fq2 {
     type Output = Self;
 
     fn mul(self, rhs: Self) -> Self {
+        super::INTEGER_MULS.fetch_add(4, core::sync::atomic::Ordering::Relaxed);
         let [a, b] = self.0.map(|value| u128::from(value.0));
         let [c, d] = rhs.0.map(|value| u128::from(value.0));
         Self([
