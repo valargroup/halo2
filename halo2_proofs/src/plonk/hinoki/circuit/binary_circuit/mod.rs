@@ -194,16 +194,48 @@ impl BinaryCircuit {
         vec![
             ("binary gates", self.gates.len(), vb(&self.gates)),
             ("binary products", self.products.len(), vb(&self.products)),
-            ("binary product_factors", self.product_factors.len(), vb(&self.product_factors)),
+            (
+                "binary product_factors",
+                self.product_factors.len(),
+                vb(&self.product_factors),
+            ),
             ("binary derived", self.derived.len(), vb(&self.derived)),
-            ("binary derivation_steps", self.derivation_steps.len(), vb(&self.derivation_steps)),
-            ("binary wire_offsets", self.wire_offsets.len(), vb(&self.wire_offsets)),
-            ("binary wide_wire_offsets", self.wide_wire_offsets.len(), self.wide_wire_offsets.capacity() * 24),
-            ("binary wide_spans", self.wide_spans.len(), vb(&self.wide_spans)),
+            (
+                "binary derivation_steps",
+                self.derivation_steps.len(),
+                vb(&self.derivation_steps),
+            ),
+            (
+                "binary wire_offsets",
+                self.wire_offsets.len(),
+                vb(&self.wire_offsets),
+            ),
+            (
+                "binary wide_wire_offsets",
+                self.wide_wire_offsets.len(),
+                self.wide_wire_offsets.capacity() * 24,
+            ),
+            (
+                "binary wide_spans",
+                self.wide_spans.len(),
+                vb(&self.wide_spans),
+            ),
             ("binary inputs", self.inputs.len(), vb(&self.inputs)),
-            ("binary bindings", self.bindings.len(), vb(&self.bindings) + self.bindings.iter().map(|b| b.context.len()).sum::<usize>()),
-            ("binary additions", self.additions.len(), vb(&self.additions)),
-            ("binary projected_constants", self.projected_constants.iter().map(Vec::len).sum(), self.projected_constants.iter().map(vb).sum()),
+            (
+                "binary bindings",
+                self.bindings.len(),
+                vb(&self.bindings) + self.bindings.iter().map(|b| b.context.len()).sum::<usize>(),
+            ),
+            (
+                "binary additions",
+                self.additions.len(),
+                vb(&self.additions),
+            ),
+            (
+                "binary projected_constants",
+                self.projected_constants.iter().map(Vec::len).sum(),
+                self.projected_constants.iter().map(vb).sum(),
+            ),
         ]
     }
 
@@ -1064,13 +1096,21 @@ impl BinaryCircuit {
                         }
                     }
                 }
-                for s in addition.output as usize..addition.output as usize + addition.width + addition.carry_width {
+                for s in addition.output as usize
+                    ..addition.output as usize + addition.width + addition.carry_width
+                {
                     slot_create[s] = pos;
                 }
                 pos += 1;
             }
             while defined < through {
-                wires[2] += touch(self, &self.derived[defined], pos, &mut slot_last, &mut d_last);
+                wires[2] += touch(
+                    self,
+                    &self.derived[defined],
+                    pos,
+                    &mut slot_last,
+                    &mut d_last,
+                );
                 first(self, &self.derived[defined], pos, &mut d_first);
                 d_create[defined] = pos;
                 defined += 1;
@@ -1088,7 +1128,9 @@ impl BinaryCircuit {
             pos += 1;
         }
         for addition in additions {
-            for s in addition.output as usize..addition.output as usize + addition.width + addition.carry_width {
+            for s in addition.output as usize
+                ..addition.output as usize + addition.width + addition.carry_width
+            {
                 slot_create[s] = pos;
             }
             pos += 1;
@@ -1110,7 +1152,11 @@ impl BinaryCircuit {
         };
         let mut slot_long = [0usize; 4];
         for s in 0..self.bits {
-            let c = if slot_create[s] == u32::MAX { 0 } else { slot_create[s] };
+            let c = if slot_create[s] == u32::MAX {
+                0
+            } else {
+                slot_create[s]
+            };
             add(&mut diff, &mut slot_long, c, slot_last[s]);
         }
         let mut long = [0usize; 4];
@@ -1123,15 +1169,23 @@ impl BinaryCircuit {
             if d_first[d] != u32::MAX {
                 let g = d_first[d] - d_create[d];
                 for (k, t) in [100u32, 1000, 10_000, 50_000].iter().enumerate() {
-                    if g > *t { gap[k] += 1; }
+                    if g > *t {
+                        gap[k] += 1;
+                    }
                 }
                 fdiff[d_first[d] as usize + 1] += 1;
                 fdiff[d_last[d] as usize + 1] -= 1;
             }
         }
         let (mut f, mut fmax) = (0i64, 0i64);
-        for t in 0..fdiff.len() { f += fdiff[t]; fmax = fmax.max(f); }
-        eprintln!("derived first-use gap >100/1k/10k/50k {:?}; live (first,last] max {}", gap, fmax);
+        for t in 0..fdiff.len() {
+            f += fdiff[t];
+            fmax = fmax.max(f);
+        }
+        eprintln!(
+            "derived first-use gap >100/1k/10k/50k {:?}; live (first,last] max {}",
+            gap, fmax
+        );
         let (mut live, mut dlive, mut max, mut dmax, mut both) = (0i64, 0i64, 0, 0, 0);
         for t in 0..diff.len() {
             live += diff[t];
@@ -1194,7 +1248,13 @@ impl BinaryCircuit {
             }
             while defined < through {
                 out.push(3);
-                form(&mut out, self, &self.derived[defined], gate.output, defined as u32);
+                form(
+                    &mut out,
+                    self,
+                    &self.derived[defined],
+                    gate.output,
+                    defined as u32,
+                );
                 defined += 1;
             }
             out.push(if factors.is_some() { 2 } else { 1 });
@@ -1232,7 +1292,9 @@ impl BinaryCircuit {
 
     /// Number of product gates, also after `compact`.
     pub(crate) fn product_count(&self) -> usize {
-        self.compact.as_ref().map_or(self.products.len(), |c| c.products)
+        self.compact
+            .as_ref()
+            .map_or(self.products.len(), |c| c.products)
     }
 
     /// Replace the evaluation schedule by its compressed form. Proving reads
@@ -1298,10 +1360,11 @@ impl BinaryCircuit {
         let mut steps = self.derivation_steps.len();
         let mut product = self.products.len();
         for index in (0..gates).rev() {
-            let factors = (product > 0 && self.products[product - 1] as usize == index).then(|| {
-                product -= 1;
-                (product, &self.product_factors[product])
-            });
+            let factors =
+                (product > 0 && self.products[product - 1] as usize == index).then(|| {
+                    product -= 1;
+                    (product, &self.product_factors[product])
+                });
             visit(Scheduled::Gate {
                 index,
                 gate: &self.gates[index],

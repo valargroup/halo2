@@ -227,7 +227,9 @@ impl DeviceKey {
         inputs: &[bool],
     ) -> Result<HinokiProof, String> {
         LOWMEM.with(|flag| flag.set(true));
-        let proof = self.key.prove_circuit_with_binary(circuit, instance, inputs);
+        let proof = self
+            .key
+            .prove_circuit_with_binary(circuit, instance, inputs);
         LOWMEM.with(|flag| flag.set(false));
         proof
     }

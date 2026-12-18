@@ -577,7 +577,8 @@ impl<'a> Forest<'a> {
                 // The ones cancel in the quadratic term. Both coefficients
                 // use the same weighted intersections for all integer folds.
                 let mut result = [unit_lane_weight(fold_point, self.images.len()), F::ZERO];
-                for (fold, &fold_weight) in fold_weights.iter().enumerate().take(self.images.len()) {
+                for (fold, &fold_weight) in fold_weights.iter().enumerate().take(self.images.len())
+                {
                     let [left, left_other, right, right_other] = pairs.map(|rows| {
                         let [a, b] = rows.map(|row| self.images.at(fold, row) + F::ONE);
                         [a, b, a * b]
@@ -666,7 +667,8 @@ impl<'a> Forest<'a> {
                 }
 
                 let mut result = [unit_lane_weight(fold_point, self.images.len()), F::ZERO];
-                for (fold, &fold_weight) in fold_weights.iter().enumerate().take(self.images.len()) {
+                for (fold, &fold_weight) in fold_weights.iter().enumerate().take(self.images.len())
+                {
                     let coefficients = |rows: [usize; 4]| {
                         std::array::from_fn::<_, 4, _>(|i| {
                             first_weights[i] * (self.images.at(fold, rows[i]) + F::ONE)
@@ -725,7 +727,8 @@ impl<'a> Forest<'a> {
                 let [left, right, ac, ad, bc, bd] = column_sums;
                 let endpoint_intersection = if end == 0 { ac } else { bd };
                 let mut result = [unit_lane_weight(fold_point, self.images.len()), F::ZERO];
-                for (fold, &fold_weight) in fold_weights.iter().enumerate().take(self.images.len()) {
+                for (fold, &fold_weight) in fold_weights.iter().enumerate().take(self.images.len())
+                {
                     let [a, b, c, d] = rows.map(|r| self.images.at(fold, r) + F::ONE);
                     let (l, r) = if end == 0 { (a, c) } else { (b, d) };
                     let endpoint = F::ONE + left * l + right * r + endpoint_intersection * (l * r);

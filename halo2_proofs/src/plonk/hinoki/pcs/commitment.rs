@@ -499,7 +499,12 @@ fn coset_subtree(code: Code, source: &RowSource, coset: usize) -> (Vec<F>, Vec<V
     let twiddles = basis.twiddles(log);
     let first_row = coset * rows_per_coset;
     let mut block = message.clone();
-    basis.evaluate_coset(&mut block, code.lanes(), F::from_bits(first_row as u128), &twiddles);
+    basis.evaluate_coset(
+        &mut block,
+        code.lanes(),
+        F::from_bits(first_row as u128),
+        &twiddles,
+    );
     let mut salts = vec![[0; 32]; rows_per_coset];
     let mut stream = blake3::Hasher::new_keyed(seed).finalize_xof();
     stream.set_position((first_row * size_of::<Hash>()) as u64);
@@ -535,11 +540,15 @@ impl Oracle {
         let log = self.lower;
         let lanes = self.code.lanes();
         let mut needed = Vec::new();
-        walk(positions, self.levels.len() - 1, |level, position, paired| {
-            if !paired {
-                needed.push((level, position ^ 1));
-            }
-        });
+        walk(
+            positions,
+            self.levels.len() - 1,
+            |level, position, paired| {
+                if !paired {
+                    needed.push((level, position ^ 1));
+                }
+            },
+        );
         let mut siblings: Vec<Hash> = needed
             .iter()
             .map(|&(level, position)| {

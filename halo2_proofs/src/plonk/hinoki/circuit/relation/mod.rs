@@ -436,7 +436,12 @@ impl Relation {
                     + vb(&p.products)
                     + p.products
                         .iter()
-                        .map(|f| vb(&f.left) + vb(&f.right) + vb(&f.extra) + f.extra.iter().map(vb).sum::<usize>())
+                        .map(|f| {
+                            vb(&f.left)
+                                + vb(&f.right)
+                                + vb(&f.extra)
+                                + f.extra.iter().map(vb).sum::<usize>()
+                        })
                         .sum::<usize>()
             })
             .sum();
@@ -449,16 +454,55 @@ impl Relation {
         }
         let mut out = vec![
             ("equations", self.equations.len(), vb(&self.equations)),
-            ("products", self.products.len(), vb(&self.products) + self.products.iter().map(|p| vb(&p.factors.extra)).sum::<usize>()),
+            (
+                "products",
+                self.products.len(),
+                vb(&self.products)
+                    + self
+                        .products
+                        .iter()
+                        .map(|p| vb(&p.factors.extra))
+                        .sum::<usize>(),
+            ),
             ("terms", self.terms.len(), vb(&self.terms)),
-            ("coefficients", self.coefficients.len(), vb(&self.coefficients)),
-            ("bit_products", self.bit_products.len(), vb(&self.bit_products)),
-            ("selections", self.selections.len(), vb(&self.selections) + self.selections.iter().map(|s| vb(&s.rows) + size_of_val(&*s.coefficients)).sum::<usize>()),
+            (
+                "coefficients",
+                self.coefficients.len(),
+                vb(&self.coefficients),
+            ),
+            (
+                "bit_products",
+                self.bit_products.len(),
+                vb(&self.bit_products),
+            ),
+            (
+                "selections",
+                self.selections.len(),
+                vb(&self.selections)
+                    + self
+                        .selections
+                        .iter()
+                        .map(|s| vb(&s.rows) + size_of_val(&*s.coefficients))
+                        .sum::<usize>(),
+            ),
             ("slots", self.slots.len(), vb(&self.slots)),
             ("public", self.public.len(), vb(&self.public)),
             ("steps", self.steps.len(), vb(&self.steps)),
-            ("witness_polys", self.witness_polys.len(), vb(&self.witness_polys) + polys),
-            ("witness_selections", self.witness_selections.len(), vb(&self.witness_selections) + self.witness_selections.iter().map(|s| vb(&s.inputs) + vb(&s.selectors)).sum::<usize>()),
+            (
+                "witness_polys",
+                self.witness_polys.len(),
+                vb(&self.witness_polys) + polys,
+            ),
+            (
+                "witness_selections",
+                self.witness_selections.len(),
+                vb(&self.witness_selections)
+                    + self
+                        .witness_selections
+                        .iter()
+                        .map(|s| vb(&s.inputs) + vb(&s.selectors))
+                        .sum::<usize>(),
+            ),
             ("selection tables (shared)", tables.len(), table_bytes),
         ];
         out.extend(self.binary.memory_report());

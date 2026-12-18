@@ -99,7 +99,10 @@ impl<'a> Tree<'a> {
     }
 
     fn take_layer(&mut self, depth: usize, last: bool) -> (Vec<F>, usize) {
-        let leaf = self.lazy.as_ref().map_or(self.levels.len() - 1, |lazy| lazy.leaf);
+        let leaf = self
+            .lazy
+            .as_ref()
+            .map_or(self.levels.len() - 1, |lazy| lazy.leaf);
         let level = (depth + 1).min(leaf);
         let values = if let Some(lazy) = self.lazy.as_ref().filter(|_| level >= self.levels.len()) {
             let mut values = lazy.products(level);

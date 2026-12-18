@@ -318,8 +318,13 @@ fn bit_sumcheck_lowmem(
             .zip(&witness_tables)
             .map(|((_, weights), values)| round(values, weights))
             .fold([F::ZERO; 2], sum_pair);
-        let challenge =
-            message_round(exchange, Some(coefficients), masks, point.len(), &mut target)?;
+        let challenge = message_round(
+            exchange,
+            Some(coefficients),
+            masks,
+            point.len(),
+            &mut target,
+        )?;
         point.push(challenge);
         for ((_, weights), values) in weights_tables.iter_mut().zip(&mut witness_tables) {
             bind(weights, challenge);
@@ -335,8 +340,13 @@ fn bit_sumcheck_lowmem(
     let mut columns = folded_rows_factored(shape, &point, witness);
     while weights.len() > 1 {
         let coefficients = round(&columns, &weights);
-        let challenge =
-            message_round(exchange, Some(coefficients), masks, point.len(), &mut target)?;
+        let challenge = message_round(
+            exchange,
+            Some(coefficients),
+            masks,
+            point.len(),
+            &mut target,
+        )?;
         point.push(challenge);
         bind(&mut weights, challenge);
         bind(&mut columns, challenge);
@@ -365,7 +375,9 @@ fn folded_rows_factored(shape: Shape, point: &[F], witness: &Packed) -> Vec<F> {
                     sums[row >> split] += low[row & (low.len() - 1)];
                 }
             }
-            sums.iter().zip(&high).fold(F::ZERO, |sum, (&s, &h)| sum + s * h)
+            sums.iter()
+                .zip(&high)
+                .fold(F::ZERO, |sum, (&s, &h)| sum + s * h)
         })
         .collect()
 }

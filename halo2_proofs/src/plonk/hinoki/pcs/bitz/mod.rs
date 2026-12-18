@@ -483,7 +483,12 @@ pub(super) fn reduce(
     let width = columns * FOLD_LANES;
     let (folds, row_factors) = match (claim.row_factors, prover.as_ref()) {
         (Some(factors), Some(p)) => (
-            Some(integer_folds::factored_folds(p.data, shape, factors, active_columns)),
+            Some(integer_folds::factored_folds(
+                p.data,
+                shape,
+                factors,
+                active_columns,
+            )),
             Some(factors),
         ),
         _ => (
@@ -569,7 +574,9 @@ pub(super) fn reduce(
     let computed;
     let images = match row_factors {
         Some(factors) => {
-            computed = move |fold: usize, row: usize| integer_folds::factored_image(powers, factors, fold, row);
+            computed = move |fold: usize, row: usize| {
+                integer_folds::factored_image(powers, factors, fold, row)
+            };
             gkr::Images::Computed(2, &computed)
         }
         None => {
@@ -593,7 +600,8 @@ pub(super) fn reduce(
             .iter()
             .map(|tree| {
                 let padded = p.padded;
-                Box::new(move |i: usize| tree.factors[i].value(padded)) as Box<dyn Fn(usize) -> F + Sync>
+                Box::new(move |i: usize| tree.factors[i].value(padded))
+                    as Box<dyn Fn(usize) -> F + Sync>
             })
             .collect(),
         _ => Vec::new(),
@@ -655,9 +663,18 @@ pub(super) fn reduce(
     let mut padding = vec![F::ZERO; layout.end_word() * WORD_BITS - layout.first_bit];
     for tree in trees {
         let scale = branches[tree.lane / width] * lanes[tree.lane % width];
-        let rows = if lowmem { tree.factors.len() } else { row_low.len() };
+        let rows = if lowmem {
+            tree.factors.len()
+        } else {
+            row_low.len()
+        };
         for (i, factor) in tree.factors.into_iter().enumerate().take(rows) {
-            target += project_factor(factor, scale * row_weight(i), layout.first_bit, &mut padding);
+            target += project_factor(
+                factor,
+                scale * row_weight(i),
+                layout.first_bit,
+                &mut padding,
+            );
         }
     }
     drop(row_low);

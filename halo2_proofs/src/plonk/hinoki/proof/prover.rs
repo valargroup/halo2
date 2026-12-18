@@ -87,8 +87,8 @@ impl HinokiKey {
         let mut context = [0; 32];
         transcript.fill_sampling_bytes(&mut context);
         let (rows, columns) = opening_weights(self, &terminal);
-        let row_factors = crate::plonk::hinoki::lowmem::active()
-            .then(|| opening_row_factors(self, &terminal));
+        let row_factors =
+            crate::plonk::hinoki::lowmem::active().then(|| opening_row_factors(self, &terminal));
         let mut claim = open_claim(&bits, &terminal, &bridge, &rows, &columns);
         claim.row_factors = row_factors
             .as_ref()

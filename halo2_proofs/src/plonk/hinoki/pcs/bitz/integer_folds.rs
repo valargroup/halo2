@@ -4,8 +4,8 @@ use std::sync::LazyLock;
 
 use maybe_rayon::prelude::*;
 
-use super::super::{equality_table, Packed, Shape, SumClaimGf, F, FOLD_LOG};
 use super::super::gkr::Images;
+use super::super::{equality_table, Packed, Shape, SumClaimGf, F, FOLD_LOG};
 use crate::plonk::hinoki::fp64_field::Fq2;
 
 pub(super) fn row_images<const N: usize>(powers: &Powers, weights: &[Vec<u128>; N]) -> [Vec<F>; N] {
@@ -41,7 +41,12 @@ pub(super) fn factored_folds(
 
 /// One entry of [`row_images`] for row weights given as the two factors of
 /// their equality table.
-pub(super) fn factored_image(powers: &Powers, (low, high): (&[Fq2], &[Fq2]), fold: usize, row: usize) -> F {
+pub(super) fn factored_image(
+    powers: &Powers,
+    (low, high): (&[Fq2], &[Fq2]),
+    fold: usize,
+    row: usize,
+) -> F {
     let split = low.len().trailing_zeros();
     let weight = (low[row & (low.len() - 1)] * high[row >> split]).coordinates();
     powers.word_image(u64::try_from(weight[fold]).expect("fp64 row exponent"))
@@ -74,13 +79,14 @@ pub(super) fn factored_row_claim(
     let (low, high) = (low.to_vec(), high.to_vec());
     let rows = move |row: usize| {
         // Only the two coordinate folds have images, as in `row_claim`.
-        let coefficient = fold_weights
-            .iter()
-            .enumerate()
-            .take(2)
-            .fold(F::ZERO, |sum, (fold, &alpha)| {
-                sum + alpha * (factored_image(powers, (&low, &high), fold, row) + F::ONE)
-            });
+        let coefficient =
+            fold_weights
+                .iter()
+                .enumerate()
+                .take(2)
+                .fold(F::ZERO, |sum, (fold, &alpha)| {
+                    sum + alpha * (factored_image(powers, (&low, &high), fold, row) + F::ONE)
+                });
         eq_low[row & (eq_low.len() - 1)] * eq_high[row >> split] * coefficient * scale
     };
     let mut columns = equality_table(column_point);

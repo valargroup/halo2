@@ -197,7 +197,8 @@ impl Predictor {
             };
             varint(out, code);
         }
-        self.previous.insert(key, (references[0], references[1], wires.to_vec()));
+        self.previous
+            .insert(key, (references[0], references[1], wires.to_vec()));
     }
 
     fn decode(
@@ -302,7 +303,9 @@ impl Encoder {
             Scheduled::Derived { affine, .. } => circuit.wires(affine).len(),
             Scheduled::Gate { gate, factors, .. } => {
                 circuit.wires(&gate.linear).len()
-                    + factors.map_or(0, |(_, [l, r])| circuit.wires(l).len() + circuit.wires(r).len())
+                    + factors.map_or(0, |(_, [l, r])| {
+                        circuit.wires(l).len() + circuit.wires(r).len()
+                    })
             }
         };
         if self.steps == CHUNK_STEPS || (self.steps > 0 && self.wires + count > CHUNK_WIRES) {
@@ -314,7 +317,10 @@ impl Encoder {
         match step {
             Scheduled::Addition(addition) => {
                 self.out.push(ADDITION);
-                varint(&mut self.out, zigzag(i64::from(addition.output) - i64::from(self.last_output)));
+                varint(
+                    &mut self.out,
+                    zigzag(i64::from(addition.output) - i64::from(self.last_output)),
+                );
                 varint(&mut self.out, addition.width as u64);
                 varint(&mut self.out, addition.carry_width as u64);
                 varint(&mut self.out, addition.inputs().count() as u64);
@@ -329,7 +335,8 @@ impl Encoder {
                         }
                     }
                 }
-                self.last_output = addition.output + (addition.width + addition.carry_width) as u32 - 1;
+                self.last_output =
+                    addition.output + (addition.width + addition.carry_width) as u32 - 1;
             }
             Scheduled::Derived { index, affine } => {
                 assert_eq!(index as u32, self.derived);
@@ -346,9 +353,16 @@ impl Encoder {
                 factors,
             } => {
                 assert_eq!(index as u32, self.gate);
-                let tag = if factors.is_some() { PRODUCT_GATE } else { GATE };
+                let tag = if factors.is_some() {
+                    PRODUCT_GATE
+                } else {
+                    GATE
+                };
                 self.out.push(tag);
-                varint(&mut self.out, zigzag(i64::from(gate.output) - i64::from(self.last_output)));
+                varint(
+                    &mut self.out,
+                    zigzag(i64::from(gate.output) - i64::from(self.last_output)),
+                );
                 let mut key = vec![u32::from(tag)];
                 let mut forms = vec![&gate.linear];
                 if let Some((_, [left, right])) = factors {
@@ -399,7 +413,10 @@ impl CompactBinary {
 
     /// Bytes held on the heap.
     pub(in crate::plonk::hinoki) fn heap_bytes(&self) -> usize {
-        self.chunks.iter().map(|c| c.frame.capacity()).sum::<usize>()
+        self.chunks
+            .iter()
+            .map(|c| c.frame.capacity())
+            .sum::<usize>()
             + self.chunks.capacity() * size_of::<Chunk>()
             + self.inputs.capacity() * 4
             + self.product_gates.capacity()
@@ -487,7 +504,13 @@ impl CompactBinary {
                     let mut key = vec![u32::from(DERIVATION)];
                     let [(constant, len), ..] = forms(&mut reader, 1, &mut key);
                     let start = steps.wires.len() as u32;
-                    predictor.decode(&mut reader, key, [last_output, derived], len as usize, &mut steps.wires);
+                    predictor.decode(
+                        &mut reader,
+                        key,
+                        [last_output, derived],
+                        len as usize,
+                        &mut steps.wires,
+                    );
                     steps.steps.push(Step::Derived {
                         index: derived,
                         form: Form {
@@ -505,7 +528,13 @@ impl CompactBinary {
                     let headers = forms(&mut reader, count, &mut key);
                     let total: u32 = headers[..count].iter().map(|&(_, len)| len).sum();
                     let mut start = steps.wires.len() as u32;
-                    predictor.decode(&mut reader, key, [output, derived], total as usize, &mut steps.wires);
+                    predictor.decode(
+                        &mut reader,
+                        key,
+                        [output, derived],
+                        total as usize,
+                        &mut steps.wires,
+                    );
                     let mut form = |(constant, len): (bool, u32)| {
                         let form = Form {
                             constant,

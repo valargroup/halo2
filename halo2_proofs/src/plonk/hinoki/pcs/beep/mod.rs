@@ -402,11 +402,7 @@ pub(super) fn commit(params: Code, message: &[F]) -> Option<Oracle> {
 }
 
 fn random_seed() -> Option<Hash> {
-    if let Some((fixed, counter)) = crate::plonk::hinoki::FIXED_RANDOMNESS
-        .lock()
-        .ok()?
-        .as_mut()
-    {
+    if let Some((fixed, counter)) = crate::plonk::hinoki::FIXED_RANDOMNESS.lock().ok()?.as_mut() {
         let seed = *blake3::Hasher::new_keyed(fixed)
             .update(&counter.to_le_bytes())
             .finalize()
