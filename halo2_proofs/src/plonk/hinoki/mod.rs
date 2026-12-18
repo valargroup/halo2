@@ -8,6 +8,7 @@ mod binary_field;
 mod circuit;
 mod fp64_field;
 mod instance;
+mod lowmem;
 mod pcs;
 mod proof;
 mod transcript;
@@ -16,6 +17,7 @@ pub use circuit::binary_circuit::{BinaryCircuit, BinaryCircuitBuilder, BinaryWir
 pub use circuit::layout::CellAddress;
 pub use circuit::synthesis::{advice_column_index, CircuitLayout};
 pub use instance::{InstanceShape, InstanceValue};
+pub use lowmem::DeviceKey;
 pub use proof::{HinokiKey, HinokiProof, OpeningProfile};
 
 /// 64-by-64-bit carryless multiplications, for operation counts.
@@ -30,6 +32,12 @@ pub static F128_REDUCTIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 
 /// Called with a stage name at each prover and key-build stage, for memory probes.
 pub static STAGE_HOOK: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+
+/// When set, every random seed the prover draws is derived from this seed and
+/// a counter instead of the system generator, so that two provers given the
+/// same seed can be compared byte for byte. For measurements and tests only.
+pub static FIXED_RANDOMNESS: std::sync::Mutex<Option<([u8; 32], u64)>> =
+    std::sync::Mutex::new(None);
 
 /// Report a stage to [`STAGE_HOOK`], if one is set.
 pub(crate) fn probe(name: &str) {

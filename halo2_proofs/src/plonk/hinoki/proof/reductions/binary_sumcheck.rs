@@ -6,7 +6,7 @@ use crate::multicore::TheBestReduce;
 use crate::plonk::hinoki::{
     binary_field::{equality_table as eq_table, interpolate, ProductSum, F128 as Gf},
     circuit::{
-        binary_circuit::{Affine, Wire},
+        binary_circuit::{Affine, Scheduled, Wire},
         relation::{BoundBits, SeparatedBinary},
     },
     pcs::{CircuitMasks, Exchange, MaskState, MaskedCircuit, Shape, SumClaimGf},
@@ -511,6 +511,77 @@ impl<'a> BindingWeights<'a> {
     }
 }
 
+/// The binary projection kept as the circuit and its weights. Each pass
+/// regenerates the slot coefficients with a reverse walk.
+pub(in crate::plonk::hinoki) struct StreamedProjection<'a> {
+    evaluation: BinaryEvaluation<'a>,
+    placement: &'a SeparatedBinary,
+    bindings: BindingWeights<'a>,
+    scale: Gf,
+}
+
+impl StreamedProjection<'_> {
+    pub(in crate::plonk::hinoki) fn scale(&mut self, scalar: Gf) {
+        self.scale *= scalar;
+    }
+
+    /// Visit the scaled weight of every packed address the projection
+    /// touches. An address can be visited more than once.
+    pub(in crate::plonk::hinoki) fn for_each(&self, mut visit: impl FnMut(usize, Gf)) {
+        const DERIVED: u32 = 1 << 31;
+        let relation = self.evaluation.relation;
+        let weights = &self.evaluation.gate_weights;
+        let products = &self.evaluation.product_weights;
+        let eta = self.evaluation.eta;
+        let scale = self.scale;
+        let mut live = crate::plonk::hinoki::lowmem::LiveMap::new(16);
+        let add = |live: &mut crate::plonk::hinoki::lowmem::LiveMap, affine: &Affine, weight: Gf| {
+            relation.fold_wires(affine, (), |(), wire| match wire {
+                Wire::Witness(slot) => live.add(slot, weight),
+                Wire::Derived(index) => live.add(index | DERIVED, weight),
+            });
+        };
+        let mut emit = |slot: u32, weight: Gf| {
+            if weight != Gf::ZERO {
+                visit(self.placement.address(slot as usize), weight * scale);
+            }
+        };
+        relation.walk_back(|step| match step {
+            Scheduled::Gate {
+                index,
+                gate,
+                factors,
+            } => {
+                let weight = weights.at(index);
+                emit(gate.output, live.take(gate.output) + weight);
+                add(&mut live, &gate.linear, weight);
+                if let Some((product, [left, right])) = factors {
+                    let product_weight = products.at(product);
+                    add(&mut live, left, product_weight);
+                    add(&mut live, right, product_weight * (eta * weight));
+                }
+            }
+            Scheduled::Derived { index, affine } => {
+                let weight = live.take(index as u32 | DERIVED);
+                if weight != Gf::ZERO {
+                    add(&mut live, affine, weight);
+                }
+            }
+            Scheduled::Addition(addition) => {
+                let start = addition.output;
+                for slot in start..start + (addition.width + addition.carry_width) as u32 {
+                    emit(slot, live.take(slot));
+                }
+            }
+        });
+        live.drain(|key, weight| {
+            debug_assert_eq!(key & DERIVED, 0, "derived wires are defined in the walk");
+            emit(key, weight);
+        });
+        self.bindings.apply(|bit, weight| visit(bit, weight * scale));
+    }
+}
+
 struct Projection {
     rows: Vec<Vec<Gf>>,
     row_log: usize,
@@ -599,6 +670,28 @@ fn project<'a>(
                 slots: Vec::new(),
                 evaluation: Some(evaluation),
                 start,
+                bindings,
+                scale: Gf::ONE,
+            },
+            target,
+        ));
+    }
+
+    if crate::plonk::hinoki::lowmem::active() {
+        let placement = placement?;
+        let bindings = bindings?;
+        let evaluation = BinaryEvaluation {
+            relation,
+            gate_weights: weights.clone(),
+            product_weights,
+            eta,
+        };
+        target += evaluation.constant();
+        target += bindings.apply(|_, _| {});
+        return Some(SumClaimGf::streamed(
+            StreamedProjection {
+                evaluation,
+                placement,
                 bindings,
                 scale: Gf::ONE,
             },

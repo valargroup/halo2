@@ -1015,3 +1015,251 @@ mod tests {
         }
     }
 }
+
+impl BinaryCircuit {
+    /// Print wire counts and the live widths of a scheduled walk (low-memory analysis).
+    pub(crate) fn lifetime_report(&self) {
+        let nd = self.derived.len();
+        let mut slot_create = vec![u32::MAX; self.bits];
+        let mut slot_last = vec![0u32; self.bits];
+        let mut d_create = vec![0u32; nd];
+        let mut d_last = vec![0u32; nd];
+        let mut d_first = vec![u32::MAX; nd];
+        for &s in &self.inputs {
+            slot_create[s as usize] = 0;
+        }
+        let mut wires = [0usize; 3];
+        let mut pos = 1u32;
+        let touch = |c: &BinaryCircuit, a: &Affine, pos: u32, sl: &mut [u32], dl: &mut [u32]| {
+            let mut n = 0;
+            c.fold_wires(a, (), |(), w| {
+                n += 1;
+                match w {
+                    Wire::Witness(s) => sl[s as usize] = sl[s as usize].max(pos),
+                    Wire::Derived(d) => dl[d as usize] = dl[d as usize].max(pos),
+                }
+            });
+            n
+        };
+        let first = |c: &BinaryCircuit, a: &Affine, pos: u32, df: &mut [u32]| {
+            c.fold_wires(a, (), |(), w| {
+                if let Wire::Derived(d) = w {
+                    df[d as usize] = df[d as usize].min(pos);
+                }
+            });
+        };
+        let mut additions = self.additions.iter().peekable();
+        let mut defined = 0;
+        for (index, (gate, factors, through)) in self.scheduled_gates().enumerate() {
+            while let Some(addition) = additions.next_if(|add| add.before_gate == index) {
+                for input in addition.inputs() {
+                    for bit in input {
+                        if let word_additions::Bit::Witness { slot, .. } = bit {
+                            slot_last[*slot as usize] = slot_last[*slot as usize].max(pos);
+                        }
+                    }
+                }
+                for s in addition.output as usize..addition.output as usize + addition.width + addition.carry_width {
+                    slot_create[s] = pos;
+                }
+                pos += 1;
+            }
+            while defined < through {
+                wires[2] += touch(self, &self.derived[defined], pos, &mut slot_last, &mut d_last);
+                first(self, &self.derived[defined], pos, &mut d_first);
+                d_create[defined] = pos;
+                defined += 1;
+                pos += 1;
+            }
+            wires[0] += touch(self, &gate.linear, pos, &mut slot_last, &mut d_last);
+            first(self, &gate.linear, pos, &mut d_first);
+            if let Some([l, r]) = factors {
+                first(self, l, pos, &mut d_first);
+                first(self, r, pos, &mut d_first);
+                wires[1] += touch(self, l, pos, &mut slot_last, &mut d_last);
+                wires[1] += touch(self, r, pos, &mut slot_last, &mut d_last);
+            }
+            slot_create[gate.output as usize] = pos;
+            pos += 1;
+        }
+        for addition in additions {
+            for s in addition.output as usize..addition.output as usize + addition.width + addition.carry_width {
+                slot_create[s] = pos;
+            }
+            pos += 1;
+        }
+        let uncreated = slot_create.iter().filter(|&&c| c == u32::MAX).count();
+        let mut diff = vec![0i64; pos as usize + 2];
+        let mut ddiff = vec![0i64; pos as usize + 2];
+        let add = |diff: &mut Vec<i64>, long: &mut [usize; 4], c: u32, l: u32| {
+            if l > c {
+                diff[c as usize + 1] += 1;
+                diff[l as usize + 1] -= 1;
+                let life = l - c;
+                for (k, t) in [1000u32, 10_000, 50_000, 150_000].iter().enumerate() {
+                    if life > *t {
+                        long[k] += 1;
+                    }
+                }
+            }
+        };
+        let mut slot_long = [0usize; 4];
+        for s in 0..self.bits {
+            let c = if slot_create[s] == u32::MAX { 0 } else { slot_create[s] };
+            add(&mut diff, &mut slot_long, c, slot_last[s]);
+        }
+        let mut long = [0usize; 4];
+        for d in 0..nd {
+            add(&mut ddiff, &mut long, d_create[d], d_last[d]);
+        }
+        let mut gap = [0usize; 4];
+        let mut fdiff = vec![0i64; pos as usize + 2];
+        for d in 0..nd {
+            if d_first[d] != u32::MAX {
+                let g = d_first[d] - d_create[d];
+                for (k, t) in [100u32, 1000, 10_000, 50_000].iter().enumerate() {
+                    if g > *t { gap[k] += 1; }
+                }
+                fdiff[d_first[d] as usize + 1] += 1;
+                fdiff[d_last[d] as usize + 1] -= 1;
+            }
+        }
+        let (mut f, mut fmax) = (0i64, 0i64);
+        for t in 0..fdiff.len() { f += fdiff[t]; fmax = fmax.max(f); }
+        eprintln!("derived first-use gap >100/1k/10k/50k {:?}; live (first,last] max {}", gap, fmax);
+        let (mut live, mut dlive, mut max, mut dmax, mut both) = (0i64, 0i64, 0, 0, 0);
+        for t in 0..diff.len() {
+            live += diff[t];
+            dlive += ddiff[t];
+            max = max.max(live);
+            dmax = dmax.max(dlive);
+            both = both.max(live + dlive);
+        }
+        eprintln!(
+            "binary walk: positions {} wires linear {} factors {} derived {} (arena {} cap {} wide {}) uncreated {}",
+            pos, wires[0], wires[1], wires[2], self.wire_offsets.len(), self.wire_offsets.capacity(),
+            self.wide_wire_offsets.len(), uncreated
+        );
+        eprintln!(
+            "binary walk live: slots max {} derived max {} combined max {}; slot lifetimes >1k/10k/50k/150k {:?}; derived {:?}",
+            max, dmax, both, slot_long, long
+        );
+    }
+}
+
+impl BinaryCircuit {
+    /// Serialize the scheduled walk as relative varints (low-memory analysis).
+    pub(crate) fn schedule_bytes(&self) -> Vec<u8> {
+        fn varint(out: &mut Vec<u8>, mut v: u64) {
+            while v >= 0x80 {
+                out.push((v as u8) | 0x80);
+                v >>= 7;
+            }
+            out.push(v as u8);
+        }
+        let mut out = Vec::new();
+        let form = |out: &mut Vec<u8>, c: &BinaryCircuit, a: &Affine, slot: u32, derived: u32| {
+            let n = c.wires(a).len();
+            varint(out, ((n as u64) << 1) | u64::from(a.constant()));
+            c.fold_wires(a, (), |(), w| match w {
+                Wire::Witness(s) => varint(out, u64::from(slot - s) << 1),
+                Wire::Derived(d) => varint(out, (u64::from(derived - d) << 1) | 1),
+            });
+        };
+        let mut additions = self.additions.iter().peekable();
+        let mut defined = 0usize;
+        let mut last_output = 0u32;
+        for (index, (gate, factors, through)) in self.scheduled_gates().enumerate() {
+            while let Some(addition) = additions.next_if(|add| add.before_gate == index) {
+                out.push(4);
+                varint(&mut out, u64::from(addition.output - last_output));
+                varint(&mut out, addition.width as u64);
+                varint(&mut out, addition.carry_width as u64);
+                for input in addition.inputs() {
+                    for bit in input {
+                        match bit {
+                            word_additions::Bit::Constant(v) => out.push(u8::from(*v)),
+                            word_additions::Bit::Witness { slot, inverted } => varint(
+                                &mut out,
+                                2 + u64::from(*inverted) + (u64::from(addition.output - slot) << 1),
+                            ),
+                        }
+                    }
+                }
+            }
+            while defined < through {
+                out.push(3);
+                form(&mut out, self, &self.derived[defined], gate.output, defined as u32);
+                defined += 1;
+            }
+            out.push(if factors.is_some() { 2 } else { 1 });
+            varint(&mut out, u64::from(gate.output - last_output));
+            last_output = gate.output;
+            form(&mut out, self, &gate.linear, gate.output, defined as u32);
+            if let Some([l, r]) = factors {
+                form(&mut out, self, l, gate.output, defined as u32);
+                form(&mut out, self, r, gate.output, defined as u32);
+            }
+        }
+        out
+    }
+}
+
+/// One step of the evaluation schedule, visited in reverse by [`BinaryCircuit::walk_back`].
+pub(crate) enum Scheduled<'a> {
+    /// A gate with its product index and factors, if it has a product.
+    Gate {
+        index: usize,
+        gate: &'a Gate,
+        factors: Option<(usize, &'a [Affine; 2])>,
+    },
+    /// A derived wire's definition, scheduled before the first gate that may use it.
+    Derived { index: usize, affine: &'a Affine },
+    /// A word addition writing its output and carry slots.
+    Addition(&'a word_additions::Addition),
+}
+
+impl BinaryCircuit {
+    /// Visit the evaluation schedule of `evaluate_recording_products` in
+    /// reverse. Every use of a slot or derived wire precedes its definition.
+    pub(crate) fn walk_back(&self, mut visit: impl FnMut(Scheduled<'_>)) {
+        let gates = self.gates.len();
+        let mut additions = self.additions.len();
+        while additions > 0 && self.additions[additions - 1].before_gate >= gates {
+            additions -= 1;
+            visit(Scheduled::Addition(&self.additions[additions]));
+        }
+        let mut steps = self.derivation_steps.len();
+        let mut product = self.products.len();
+        for index in (0..gates).rev() {
+            let factors = (product > 0 && self.products[product - 1] as usize == index).then(|| {
+                product -= 1;
+                (product, &self.product_factors[product])
+            });
+            visit(Scheduled::Gate {
+                index,
+                gate: &self.gates[index],
+                factors,
+            });
+            if steps > 0 && self.derivation_steps[steps - 1].0 as usize == index {
+                let last = self.derivation_steps[steps - 1].1 as usize;
+                let first = if steps >= 2 {
+                    self.derivation_steps[steps - 2].1 as usize + 1
+                } else {
+                    0
+                };
+                steps -= 1;
+                for d in (first..=last).rev() {
+                    visit(Scheduled::Derived {
+                        index: d,
+                        affine: &self.derived[d],
+                    });
+                }
+            }
+            while additions > 0 && self.additions[additions - 1].before_gate == index {
+                additions -= 1;
+                visit(Scheduled::Addition(&self.additions[additions]));
+            }
+        }
+    }
+}
