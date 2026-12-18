@@ -149,7 +149,7 @@ mod tests {
                 .collect();
             let forest = Forest::new(
                 shape,
-                super::Images::Stored(&images),
+                super::super::Images::Stored(&images),
                 &witness,
                 active_columns,
                 super::super::WitnessProducts::Stream,
