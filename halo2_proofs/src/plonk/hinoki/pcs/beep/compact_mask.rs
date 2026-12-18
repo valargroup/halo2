@@ -41,6 +41,7 @@ impl Layout {
                 let remaining = available.len().checked_sub(i).filter(|&n| n > 0)?;
                 let mut bytes = [0; 8];
                 stream.fill(&mut bytes);
+                crate::plonk::hinoki::count(&crate::plonk::hinoki::BLAKE3_BYTES, bytes.len());
                 let j = i + (u64::from_le_bytes(bytes) % remaining as u64) as usize;
                 available.swap(i, j);
                 let scale = loop {

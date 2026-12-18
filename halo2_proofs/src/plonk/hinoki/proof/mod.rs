@@ -56,15 +56,15 @@ pub struct OpeningProfile<'a> {
 /// Key for masked fp64 proofs with prime fingerprints.
 pub struct HinokiKey {
     pub(in crate::plonk::hinoki) relation: Relation,
-    pub(in crate::plonk::hinoki) advice_selection: AdviceSelection,
-    pub(in crate::plonk::hinoki) domain: &'static [u8],
-    pub(in crate::plonk::hinoki) digest: [u8; 32],
-    pub(in crate::plonk::hinoki) shape: Shape,
-    pub(in crate::plonk::hinoki) beep: Policy,
-    pub(in crate::plonk::hinoki) binary_masks: BinaryMasks,
-    pub(in crate::plonk::hinoki) pallas: masked_pallas::Layout,
-    pub(in crate::plonk::hinoki) bits: fp64_bit_sumcheck::Layout,
-    pub(in crate::plonk::hinoki) opening: bitz::Layout,
+    advice_selection: AdviceSelection,
+    domain: &'static [u8],
+    digest: [u8; 32],
+    shape: Shape,
+    beep: Policy,
+    binary_masks: BinaryMasks,
+    pallas: masked_pallas::Layout,
+    bits: fp64_bit_sumcheck::Layout,
+    opening: bitz::Layout,
 }
 
 /// Masked fp64 proof, including the shared packed witness opening.
@@ -218,12 +218,26 @@ impl HinokiKey {
     }
 }
 
+/// The low and high factors of the opening's row equality table.
+fn opening_row_factors(
+    key: &HinokiKey,
+    terminal: &fp64_bit_sumcheck::Terminal,
+) -> (Vec<Fq2>, Vec<Fq2>) {
+    let (row, _) = terminal.point.split_at(key.shape.log_rows());
+    let (low, high) = row.split_at(row.len() / 2);
+    (eq_table(low), eq_table(high))
+}
+
 fn opening_weights(
     key: &HinokiKey,
     terminal: &fp64_bit_sumcheck::Terminal,
 ) -> ([Vec<u128>; 2], Vec<Fq2>) {
     let (row, col) = terminal.point.split_at(key.shape.log_rows());
-    let row = eq_table(row);
+    let row = if crate::plonk::hinoki::lowmem::active() {
+        Vec::new()
+    } else {
+        eq_table(row)
+    };
     let columns = eq_table(col)
         .into_iter()
         .map(|w| w * terminal.weight)
@@ -244,6 +258,7 @@ fn open_claim<'a>(
 ) -> bitz::Claim<'a> {
     bitz::Claim {
         rows,
+        row_factors: None,
         columns,
         terminal: terminal.value,
         round_weights: &terminal.round_weights,

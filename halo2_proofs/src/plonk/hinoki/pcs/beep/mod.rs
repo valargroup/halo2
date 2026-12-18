@@ -426,6 +426,7 @@ fn random_stream() -> Option<blake3::OutputReader> {
 fn random_field(stream: &mut blake3::OutputReader) -> F {
     let mut bytes = [0; size_of::<F>()];
     stream.fill(&mut bytes);
+    crate::plonk::hinoki::count(&crate::plonk::hinoki::BLAKE3_BYTES, bytes.len());
     F::from_bytes(bytes)
 }
 

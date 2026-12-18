@@ -36,7 +36,7 @@ pub(in crate::plonk::hinoki) fn masked_circuit<'a>(
     exchange
         .transcript
         .absorb_slice(b"masked binary gate sumcheck v1");
-    let dimension = arity(relation.gates.len());
+    let dimension = arity(relation.gate_count());
     let point = if dimension == 0 {
         Vec::new()
     } else {
@@ -44,12 +44,22 @@ pub(in crate::plonk::hinoki) fn masked_circuit<'a>(
     };
     let weights = GateWeights::factored(&point);
     let mut masks = MaskState::new(layout, prover.map(|(_, masks)| masks));
-    if prover.is_some_and(|(operands, _)| operands.len() != relation.products.len()) {
+    if prover.is_some_and(|(operands, _)| operands.len() != relation.product_count()) {
         return None;
     }
+    // A compacted circuit decodes its product gates only for these rounds.
+    let decoded: Vec<u32> = match &relation.compact {
+        Some(compact) if prover.is_some() => compact.product_gates().map(|gate| gate as u32).collect(),
+        _ => Vec::new(),
+    };
+    let gates = if relation.compact.is_some() {
+        &decoded
+    } else {
+        &relation.products
+    };
     let source = prover.map(|(operands, _)| ProductSource {
         operands,
-        gates: &relation.products,
+        gates,
         weights: &weights,
     });
     let initial = source.as_ref().map(ProductSource::first_round);
@@ -57,7 +67,7 @@ pub(in crate::plonk::hinoki) fn masked_circuit<'a>(
     let mut claim = linear.clone();
     let mut coefficients = initial.map(|[_, c0, c2]| [c0, c2]);
     let mut tables = None;
-    let rounds = arity(relation.products.len());
+    let rounds = arity(relation.product_count());
     let mut point = Vec::with_capacity(rounds);
     for round in 0..rounds {
         let constant = masks.round_field(exchange, || coefficients.unwrap()[0])?;
@@ -84,6 +94,8 @@ pub(in crate::plonk::hinoki) fn masked_circuit<'a>(
         )
     });
     drop(tables);
+    drop(source);
+    drop(decoded);
     let [left, right] = masks.children(exchange, 0, clear)?;
     masks.product(exchange, 0, &left, &right, &claim)?;
     let eta = exchange.scalar()?;
@@ -373,6 +385,16 @@ impl BinaryEvaluation<'_> {
         let [gates, left, right] = self.relation.projection_constant_indices();
         let sum = gates.fold(Gf::ZERO, |sum, i| sum + self.gate_weights.at(i));
         let sum = left.fold(sum, |sum, i| sum + self.product_weights.at(i));
+        if let Some(compact) = &self.relation.compact {
+            // Both index lists ascend.
+            let mut products = compact.product_gates().enumerate();
+            return right.fold(sum, |sum, i| {
+                let (_, gate) = products
+                    .find(|&(product, _)| product == i)
+                    .expect("a right-factor constant belongs to a product gate");
+                sum + self.product_weights.at(i) * (self.eta * self.gate_weights.at(gate))
+            });
+        }
         right.fold(sum, |sum, i| {
             let gate = self.relation.products[i] as usize;
             sum + self.product_weights.at(i) * (self.eta * self.gate_weights.at(gate))
@@ -496,6 +518,7 @@ impl<'a> BindingWeights<'a> {
             for i in 0..binding.width {
                 let mut weight = [0; 16];
                 weights.fill(&mut weight);
+                crate::plonk::hinoki::count(&crate::plonk::hinoki::BLAKE3_BYTES, weight.len());
                 let weight = Gf::from_bytes(weight);
                 add_bit(self.placement.address(binding.start + i), weight);
                 match &binding.bits {
@@ -546,6 +569,48 @@ impl StreamedProjection<'_> {
                 visit(self.placement.address(slot as usize), weight * scale);
             }
         };
+        if let Some(compact) = &relation.compact {
+            use crate::plonk::hinoki::lowmem::compact::{Step, DERIVED as TAG};
+            debug_assert_eq!(TAG, DERIVED);
+            let add = |live: &mut crate::plonk::hinoki::lowmem::LiveMap, wires: &[u32], weight: Gf| {
+                for &wire in wires {
+                    live.add(wire, weight);
+                }
+            };
+            compact.for_each_backward(|steps, step| match step {
+                Step::Gate {
+                    index,
+                    output,
+                    linear,
+                    factors,
+                } => {
+                    let weight = weights.at(index as usize);
+                    emit(output, live.take(output) + weight);
+                    add(&mut live, steps.wires(linear), weight);
+                    if let Some((product, left, right)) = factors {
+                        let product_weight = products.at(product as usize);
+                        add(&mut live, steps.wires(left), product_weight);
+                        add(&mut live, steps.wires(right), product_weight * (eta * weight));
+                    }
+                }
+                Step::Derived { index, form } => {
+                    let weight = live.take(index | DERIVED);
+                    if weight != Gf::ZERO {
+                        add(&mut live, steps.wires(form), weight);
+                    }
+                }
+                Step::Addition {
+                    output,
+                    width,
+                    carry_width,
+                    ..
+                } => {
+                    for slot in output..output + width + carry_width {
+                        emit(slot, live.take(slot));
+                    }
+                }
+            });
+        } else {
         relation.walk_back(|step| match step {
             Scheduled::Gate {
                 index,
@@ -574,6 +639,7 @@ impl StreamedProjection<'_> {
                 }
             }
         });
+        }
         live.drain(|key, weight| {
             debug_assert_eq!(key & DERIVED, 0, "derived wires are defined in the walk");
             emit(key, weight);

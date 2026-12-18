@@ -64,6 +64,7 @@ fn valid_work(work: &blake3::Hasher, nonce: u64) -> bool {
 pub(in crate::plonk::hinoki::proof) fn grind(transcript: &mut Blake3Transcript) -> u64 {
     let work = work(transcript);
     let nonce = (0..).find(|&n| valid_work(&work, n)).unwrap();
+    crate::plonk::hinoki::count(&crate::plonk::hinoki::GRIND_TRIES, nonce as usize + 1);
     transcript.absorb_slice(&nonce.to_le_bytes());
     nonce
 }

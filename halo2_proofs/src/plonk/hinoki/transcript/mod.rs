@@ -21,6 +21,7 @@ impl Blake3Transcript {
     }
 
     pub(super) fn absorb_slice(&mut self, message: &[u8]) {
+        super::count(&super::BLAKE3_BYTES, 9 + message.len());
         self.0
             .update(&[0])
             .update(&(message.len() as u64).to_le_bytes())
@@ -28,6 +29,8 @@ impl Blake3Transcript {
     }
 
     pub(super) fn fill_sampling_bytes(&mut self, bytes: &mut [u8]) {
+        // The header, one output block per 64 bytes, and the absorbed output.
+        super::count(&super::BLAKE3_BYTES, 9 + 64 * bytes.len().div_ceil(64) + bytes.len());
         self.0
             .update(&[1])
             .update(&(bytes.len() as u64).to_le_bytes());
@@ -79,6 +82,7 @@ impl Blake3Transcript {
                 .unwrap()
         });
         debug_assert!(Self::valid_work(&seed, nonce, bits));
+        super::count(&super::GRIND_TRIES, nonce as usize + 1);
         self.absorb_slice(&nonce.to_le_bytes());
         nonce
     }

@@ -30,6 +30,22 @@ pub static F128_PRODUCTS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// Reductions of a 256-bit carry-less product modulo the field polynomial, for operation counts.
 pub static F128_REDUCTIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Salted Merkle leaves hashed, for operation counts.
+pub static BLAKE3_LEAVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Merkle parent nodes hashed, for operation counts.
+pub static BLAKE3_NODES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Other bytes absorbed into or squeezed from BLAKE3, for operation counts.
+pub static BLAKE3_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Bytes of the low-memory key's schedule decompressed, for operation counts.
+pub static KEY_BYTES_DECODED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Proof-of-work nonces tried, for operation counts.
+pub static GRIND_TRIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Add `n` to an operation counter.
+pub(crate) fn count(counter: &std::sync::atomic::AtomicU64, n: usize) {
+    counter.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Called with a stage name at each prover and key-build stage, for memory probes.
 pub static STAGE_HOOK: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
 

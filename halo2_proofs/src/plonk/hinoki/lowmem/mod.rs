@@ -4,6 +4,9 @@
 //! and its proofs are byte-identical to [`HinokiKey`]'s given the same
 //! randomness, so the unmodified verifier accepts them.
 
+pub(in crate::plonk::hinoki) mod compact;
+pub(in crate::plonk::hinoki) use compact::CompactBinary;
+
 use pasta_curves::pallas::Base as Fp;
 
 use crate::plonk::Circuit;
@@ -147,7 +150,21 @@ impl HinokiKey {
         if std::env::var_os("HINOKI_LOWMEM_DEBUG").is_some() {
             self.describe();
         }
-        DeviceKey { key: self }
+        let mut key = self;
+        key.relation.binary.compact();
+        if std::env::var_os("HINOKI_LOWMEM_DEBUG").is_some() {
+            let compact = key.relation.binary.compact.as_ref().unwrap();
+            let (chunks, raw, packed) = compact.stream_sizes();
+            eprintln!(
+                "compact binary: {chunks} chunks, raw {raw} bytes, zstd {packed} bytes, heap {}, largest chunk {:?}",
+                compact.heap_bytes(),
+                compact.largest_chunk()
+            );
+            for (part, entries, bytes) in key.relation.memory_report() {
+                eprintln!("  key part {part:<32} {entries:>9} entries {bytes:>10} bytes");
+            }
+        }
+        DeviceKey { key }
     }
 
     fn describe(&self) {
