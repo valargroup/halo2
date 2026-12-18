@@ -23,6 +23,11 @@ pub static CARRYLESS_MULS: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 /// 64-by-64-bit integer multiplications in fp64 and its extension, for operation counts.
 pub static INTEGER_MULS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Unreduced 128-by-128-bit carry-less products (three 64-bit multiplies each), for operation counts.
+pub static F128_PRODUCTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Reductions of a 256-bit carry-less product modulo the field polynomial, for operation counts.
+pub static F128_REDUCTIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Called with a stage name at each prover and key-build stage, for memory probes.
 pub static STAGE_HOOK: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
 

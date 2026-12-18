@@ -137,6 +137,7 @@ fn reduce_product([low, middle, high]: [u128; 3]) -> u128 {
 #[allow(unsafe_code)]
 fn product_parts(left: F128, right: F128) -> [u128; 3] {
     super::CARRYLESS_MULS.fetch_add(3, core::sync::atomic::Ordering::Relaxed);
+    super::F128_PRODUCTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     use core::arch::aarch64::*;
     use std::mem::transmute;
 
@@ -165,6 +166,7 @@ fn product_parts(left: F128, right: F128) -> [u128; 3] {
 #[allow(unsafe_code)]
 fn reduce_product([low, middle, high]: [u128; 3]) -> u128 {
     super::CARRYLESS_MULS.fetch_add(2, core::sync::atomic::Ordering::Relaxed);
+    super::F128_REDUCTIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     use core::arch::aarch64::*;
     use std::mem::transmute;
 
