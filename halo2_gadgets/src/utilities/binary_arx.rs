@@ -137,12 +137,34 @@ pub(crate) fn mix<const N: usize>(
     rotations: [usize; 4],
 ) -> Result<(), &'static str> {
     state[a] = add_three(circuit, &state[a], &state[b], x)?;
-    state[d] = xor_rotated_right(&state[d], &state[a], rotations[0])?;
+    state[d] = derive_word(
+        circuit,
+        xor_rotated_right(&state[d], &state[a], rotations[0])?,
+    )?;
     state[c] = add(circuit, &state[c], &state[d])?;
-    state[b] = xor_rotated_right(&state[b], &state[c], rotations[1])?;
+    state[b] = derive_word(
+        circuit,
+        xor_rotated_right(&state[b], &state[c], rotations[1])?,
+    )?;
     state[a] = add_three(circuit, &state[a], &state[b], y)?;
-    state[d] = xor_rotated_right(&state[d], &state[a], rotations[2])?;
+    state[d] = derive_word(
+        circuit,
+        xor_rotated_right(&state[d], &state[a], rotations[2])?,
+    )?;
     state[c] = add(circuit, &state[c], &state[d])?;
-    state[b] = xor_rotated_right(&state[b], &state[c], rotations[3])?;
+    state[b] = derive_word(
+        circuit,
+        xor_rotated_right(&state[b], &state[c], rotations[3])?,
+    )?;
     Ok(())
+}
+
+/// Name each bit of `word` as one derived wire. `state[b]` and `state[d]` are
+/// only ever XORed and rotated, so without this their affine forms gain a wire
+/// with every mix and every later gate carries the whole form.
+fn derive_word<const N: usize>(
+    circuit: &mut BinaryCircuitBuilder,
+    word: Word<N>,
+) -> Result<Word<N>, &'static str> {
+    try_word(|i| circuit.derive(word[i].clone()))
 }
