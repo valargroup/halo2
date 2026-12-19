@@ -339,6 +339,22 @@ impl DeviceKey {
         postcard::to_allocvec(&self.key).expect("the key serializes")
     }
 
+    /// Moves the binary schedule's zstd frames out of the key, in the form a
+    /// device build reads them back in from: the frame count, each frame's
+    /// length and the frames, lengths as little-endian `u32`. A device build
+    /// takes the frames from its own store rather than the key, so it can
+    /// drop them while the prover isn't walking the schedule.
+    #[cfg(all(feature = "device-key", not(hinoki_device)))]
+    pub fn take_schedule_frames(&mut self) -> Vec<u8> {
+        self.key
+            .relation
+            .binary
+            .compact
+            .as_mut()
+            .expect("a device key's schedule is compact")
+            .take_frames()
+    }
+
     /// The transcript domain the key's proofs bind.
     pub fn domain(&self) -> &'static [u8] {
         self.key.domain

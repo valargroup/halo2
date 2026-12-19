@@ -54,17 +54,25 @@ pub(super) fn factored_image(
 
 /// The [`factored_image`]s of the first rows, kept for the GKR's repeated
 /// passes over the rows. Later rows are recomputed on every read.
-pub(super) struct ImageCache(Vec<[F; 2]>);
+///
+/// The images are kept as bits in buffers the build supplies, each holding a
+/// run of rows with fold 0 then fold 1, so a device can lend memory it holds
+/// for something else.
+pub(super) struct ImageCache(Vec<Vec<u128>>);
 
 impl ImageCache {
-    /// Computes both folds' images for as many of the `rows` rows as
-    /// [`image_cache_rows`] allows.
+    /// Computes both folds' images for as many of the `rows` rows as the
+    /// buffers from [`image_cache_buffers`] hold.
     pub(super) fn new(powers: &Powers, factors: (&[Fq2], &[Fq2]), rows: usize) -> Self {
-        Self(
-            (0..image_cache_rows(rows))
-                .map(|row| [0, 1].map(|fold| factored_image(powers, factors, fold, row)))
-                .collect(),
-        )
+        let mut buffers = image_cache_buffers(rows * 2 * size_of::<u128>());
+        let mut row = 0;
+        for buffer in &mut buffers {
+            while row < rows && buffer.len() + 2 <= buffer.capacity() {
+                buffer.extend([0, 1].map(|fold| factored_image(powers, factors, fold, row).bits()));
+                row += 1;
+            }
+        }
+        Self(buffers)
     }
 
     /// The image [`factored_image`] returns, from the cache if it holds the row.
@@ -75,22 +83,28 @@ impl ImageCache {
         fold: usize,
         row: usize,
     ) -> F {
-        match self.0.get(row) {
-            Some(images) => images[fold],
-            None => factored_image(powers, factors, fold, row),
+        let mut index = 2 * row + fold;
+        for buffer in &self.0 {
+            match buffer.get(index) {
+                Some(&bits) => return F::from_bits(bits),
+                None => index -= buffer.len(),
+            }
         }
+        factored_image(powers, factors, fold, row)
     }
 }
 
-/// How many of `rows` rows [`ImageCache`] holds: none in this build, whose
-/// measure is the prover's least memory, and on a device as many as its
-/// heap has room for.
-fn image_cache_rows(rows: usize) -> usize {
+/// Empty buffers for [`ImageCache`], for up to `bytes` of images: none in
+/// this build, whose measure is the prover's least memory, and on a device
+/// as much as its heap has room for.
+fn image_cache_buffers(bytes: usize) -> Vec<Vec<u128>> {
     #[cfg(hinoki_device)]
-    let bytes = crate::hinoki::image_cache_bytes();
+    return crate::hinoki::image_cache_buffers(bytes);
     #[cfg(not(hinoki_device))]
-    let bytes = 0;
-    rows.min(bytes / size_of::<[F; 2]>())
+    {
+        let _ = bytes;
+        Vec::new()
+    }
 }
 
 /// Split `point` into the low and high halves of its equality table, so
