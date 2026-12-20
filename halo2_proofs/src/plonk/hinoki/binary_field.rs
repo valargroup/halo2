@@ -87,7 +87,7 @@ impl Mul for F128 {
     type Output = Self;
     #[inline(always)]
     fn mul(self, rhs: Self) -> Self {
-        Self(reduce_product(product_parts(self, rhs)))
+        Self(product(self.0, rhs.0))
     }
 }
 
@@ -289,7 +289,20 @@ fn carryless_portable(a: u64, b: u64) -> u128 {
 ))]
 use carryless_portable as carryless;
 
-// A device build supplies its own constant-time multiply, faster on its core.
+/// The reduced product of two field elements' bits.
+#[cfg(not(all(
+    hinoki_device,
+    not(any(
+        all(target_arch = "aarch64", target_feature = "aes"),
+        all(target_arch = "x86_64", target_feature = "pclmulqdq")
+    ))
+)))]
+#[inline(always)]
+fn product(left: u128, right: u128) -> u128 {
+    reduce_product(product_parts(F128(left), F128(right)))
+}
+
+// A device build supplies its own constant-time multiplies, faster on its core.
 #[cfg(all(
     hinoki_device,
     not(any(
@@ -297,7 +310,7 @@ use carryless_portable as carryless;
         all(target_arch = "x86_64", target_feature = "pclmulqdq")
     ))
 ))]
-use crate::hinoki::clmul64 as carryless;
+use crate::hinoki::{clmul64 as carryless, f128_mul as product};
 
 pub(super) fn dot(left: &[F128], right: &[F128]) -> F128 {
     debug_assert_eq!(left.len(), right.len());
