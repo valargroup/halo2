@@ -314,7 +314,7 @@ impl SlotLayout<'_> {
         &self,
         len: usize,
         mut blocks: impl Iterator<Item = &'a [Gf]>,
-        mut visit: impl FnMut(usize, &[Gf]),
+        mut visit: impl FnMut(usize, &'a [Gf]),
     ) {
         let mut weights: &[Gf] = &[];
         self.for_each_address(len, |mut bit, mut len| {
@@ -332,6 +332,27 @@ impl SlotLayout<'_> {
         debug_assert!(weights.is_empty() && blocks.all(|block| block.is_empty()));
     }
 
+    // Split at column boundaries before distributing work. Each fragment
+    // borrows the coefficients and row weights for a single column.
+    fn for_each_fragment<'a>(
+        &self,
+        slots: &'a ProjectedSlots<'_>,
+        rows: &'a [Gf],
+        mut visit: impl FnMut(usize, &'a [Gf], &'a [Gf]),
+    ) {
+        let row_mask = rows.len() - 1;
+        let row_log = rows.len().ilog2();
+        self.for_each_run(slots.len(), slots.ordered(), |mut bit, mut coefficients| {
+            while !coefficients.is_empty() {
+                let row = bit & row_mask;
+                let len = coefficients.len().min(rows.len() - row);
+                visit(bit >> row_log, &coefficients[..len], &rows[row..row + len]);
+                coefficients = &coefficients[len..];
+                bit += len;
+            }
+        });
+    }
+
     fn evaluate_slots(
         &self,
         slots: &ProjectedSlots<'_>,
@@ -339,17 +360,31 @@ impl SlotLayout<'_> {
         columns: &[Gf],
         sums: &mut [ProductSum],
     ) -> Gf {
-        let row_mask = rows.len() - 1;
-        let row_log = rows.len().ilog2();
-        self.for_each_run(slots.len(), slots.ordered(), |mut bit, mut coefficients| {
-            while !coefficients.is_empty() {
-                let row = bit & row_mask;
-                let len = coefficients.len().min(rows.len() - row);
-                let sum = &mut sums[bit >> row_log];
-                sum.add_pairs(&coefficients[..len], &rows[row..row + len]);
-                coefficients = &coefficients[len..];
-                bit += len;
-            }
+        #[cfg(feature = "multicore")]
+        if crate::multicore::current_num_threads() > 1 && slots.len() > rows.len() {
+            // Group short fragments to amortize scheduling. Multiplying each
+            // partial dot product by its column weight before summing lets
+            // different workers contribute to the same column independently.
+            const FRAGMENTS_PER_TASK: usize = 8;
+            let mut fragments = Vec::new();
+            self.for_each_fragment(slots, rows, |column, coefficients, weights| {
+                fragments.push((column, coefficients, weights));
+            });
+            return fragments
+                .par_chunks(FRAGMENTS_PER_TASK)
+                .map(|chunk| {
+                    let mut total = ProductSum::default();
+                    for &(column, coefficients, weights) in chunk {
+                        let mut part = ProductSum::default();
+                        part.add_pairs(coefficients, weights);
+                        total.add(part.sum(), columns[column]);
+                    }
+                    total.sum()
+                })
+                .reduce(|| Gf::ZERO, |a, b| a + b);
+        }
+        self.for_each_fragment(slots, rows, |column, coefficients, weights| {
+            sums[column].add_pairs(coefficients, weights);
         });
         fold_columns(sums, columns)
     }
@@ -1056,7 +1091,7 @@ mod tests {
         // Give the prepared output uneven blocks spanning the column boundaries.
         let mut builder = BinaryCircuitBuilder::new();
         for i in 0..slots.len() {
-            if i == 7 || i == 173 {
+            if i == 7 || i == 173 || i % 19 == 0 {
                 builder.projection_boundary();
             }
             builder
@@ -1080,7 +1115,18 @@ mod tests {
         };
         let beta = Gf::from_bits(31);
         weights.scale(beta);
-        assert_eq!(weights.evaluate(&rows, &columns), expected * beta);
+        let check = || assert_eq!(weights.evaluate(&rows, &columns), expected * beta);
+        check();
+        // Several fragments share a column but land in different tasks.
+        // The first slot starts three rows before a column boundary.
+        #[cfg(feature = "multicore")]
+        for workers in [1, 4, 8] {
+            maybe_rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap()
+                .install(check);
+        }
     }
 
     #[test]
