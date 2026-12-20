@@ -54,9 +54,10 @@ fn compact(gate: &[u32]) -> Option<[u32; 4]> {
 }
 
 // A carry gate often shares a long XOR with a sum in the same block.
-// For y = a + left * (a+c) and s = left+c, use left = s+c. A high
-// bit on the second register distinguishes this from the usual compact
-// encoding. The check uses the complete form, including register zero.
+// For y = a + left * (a+c) and s = left+c, use left = s+c.
+// The sum may instead be on the right. Keep the order of the factors
+// because their weights differ. Always match the entire XOR, constants
+// included. The two high bits mark a shared sum and its side.
 fn shared_sum(
     gate: &[u32],
     sums: &HashMap<&[u32], u32>,
@@ -69,17 +70,32 @@ fn shared_sum(
         return None;
     }
     let (left, right) = rest.split_at(len as usize);
-    let &[2, first, carry] = right else {
-        return None;
-    };
-    if first != a {
-        return None;
-    }
     lookup.clear();
-    lookup.extend_from_slice(left);
-    lookup.push(carry);
-    let sum = *sums.get(lookup.as_slice())?;
-    Some([out | PRODUCT, a | PRODUCT, sum, carry])
+    let (terms, side, carry) = match (left, right) {
+        (_, &[2, first, c]) if first == a && c != u32::MAX => {
+            lookup.extend_from_slice(left);
+            lookup.push(c);
+            (lookup.as_slice(), 0, c)
+        }
+        // The first bit has no incoming carry.
+        (_, &[1, first]) if first == a => (left, 0, u32::MAX),
+        (&[first, c], &[_, ref rhs @ ..]) if first == a && c != u32::MAX => {
+            // The right factor is a + rest. Its sum was defined as
+            // c + rest + a, with the optional constant stored first.
+            let start = usize::from(rhs.first() == Some(&0));
+            if rhs.get(start) != Some(&a) {
+                return None;
+            }
+            lookup.extend_from_slice(&rhs[..start]);
+            lookup.push(c);
+            lookup.extend_from_slice(&rhs[start + 1..]);
+            lookup.push(a);
+            (lookup.as_slice(), PRODUCT, c)
+        }
+        _ => return None,
+    };
+    let sum = *sums.get(terms)?;
+    (sum & PRODUCT == 0).then_some([out | PRODUCT, a | PRODUCT, sum | side, carry])
 }
 
 // Reuse a previous definition whose interior matches the current XOR.

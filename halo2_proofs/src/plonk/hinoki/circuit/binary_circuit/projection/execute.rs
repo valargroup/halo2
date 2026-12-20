@@ -207,10 +207,16 @@ fn scatter(code: &mut &[u32], work: &mut [F], weight: F) -> bool {
 fn add_compact(work: &mut [F], short: &[u32], g: F, l: F, r: F) {
     work[(short[0] & !PRODUCT) as usize] += g;
     if short[1] & PRODUCT != 0 {
-        // a + (sum + carry)(a + carry)
-        work[(short[1] & !PRODUCT) as usize] += g + r;
-        work[short[2] as usize] += l;
-        work[short[3] as usize] += l + r;
+        let (sum, other) = if short[2] & PRODUCT == 0 {
+            (l, r)
+        } else {
+            (r, l)
+        };
+        work[(short[1] & !PRODUCT) as usize] += g + other;
+        work[(short[2] & !PRODUCT) as usize] += sum;
+        if short[3] != u32::MAX {
+            work[short[3] as usize] += l + r;
+        }
         return;
     }
     work[short[1] as usize] += g + l + r;
@@ -477,6 +483,39 @@ mod tests {
         // The right weight is 2 * 4. Its contribution to the carry
         // cancels the second gate's weight.
         assert_eq!(actual, [0, 12, 12, 12, 12, 12, 12, 12, 0, 6, 12, 0, 2, 8]);
+    }
+
+    #[test]
+    fn swapped_sum_and_first_bit_preserve_both_factor_weights() {
+        use crate::plonk::hinoki::BinaryWire;
+        let mut builder = BinaryCircuit::builder();
+        let a = builder.input().unwrap();
+        let b = builder.input().unwrap();
+        let c = builder.input().unwrap();
+        let rest = BinaryWire::constant(true).xor(&b).unwrap();
+        let rhs = a.clone().xor(&rest).unwrap();
+        builder
+            .derive(c.clone().xor(&rest).unwrap().xor(&a).unwrap())
+            .unwrap();
+        builder.derive(rhs.clone()).unwrap();
+        builder
+            .assign(a.clone(), Some([a.clone().xor(&c).unwrap(), rhs.clone()]))
+            .unwrap();
+        builder.assign(a.clone(), Some([rhs, a])).unwrap();
+        builder.projection_boundary();
+        let circuit = builder.build();
+        let plan = circuit.projection.as_ref().unwrap();
+        let code = &plan.blocks[0].gates[0];
+        assert_eq!(code.len(), 8);
+        assert_ne!(code[2] & PRODUCT, 0);
+        assert_eq!(code[7], u32::MAX);
+        let (slots, constant) =
+            plan.project(|i| F::from_bits([2, 16][i]), |i| F::from_bits([4, 32][i]));
+        // The first gate adds 4 to c and 8 to b. Only the second
+        // gate's left factor contributes to b, with weight 32.
+        assert_eq!(constant.bits(), 8 ^ 32);
+        let actual: Vec<_> = slots.ordered().flatten().map(|x| x.bits()).collect();
+        assert_eq!(actual, [2 ^ 4 ^ 8 ^ 16 ^ 32 ^ 512, 8 ^ 32, 4, 2, 16]);
     }
 
     #[test]
