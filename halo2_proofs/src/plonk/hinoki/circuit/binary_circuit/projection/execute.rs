@@ -1,6 +1,6 @@
 //! Evaluate gate weights independently, then substitute derived forms in dependency order.
 
-use super::{Block, Plan, MAX_BATCH, PRODUCT};
+use super::{Block, Plan, MAX_BATCH, PRODUCT, RUN};
 use crate::plonk::hinoki::binary_field::{independent_products, F128 as F};
 
 /// The serial path stores blocks in reverse order. Parallel batches use
@@ -312,9 +312,29 @@ impl Block {
             let mut code = &page[..];
             while !code.is_empty() {
                 match code[0] {
+                    header if header & RUN != 0 => {
+                        let count = code[1] as usize;
+                        let (ends, rest) = code[2..].split_at((header & !RUN) as usize);
+                        let (below, tail) = work.split_at_mut(j - count);
+                        let (source, above) = tail.split_at_mut(count);
+                        for &last in ends {
+                            let end = last as usize + 1;
+                            let dest = if end <= j {
+                                &mut below[end - count..end]
+                            } else {
+                                &mut above[end - j - count..end - j]
+                            };
+                            for (dst, src) in dest.iter_mut().zip(source.iter()) {
+                                *dst += *src;
+                            }
+                        }
+                        j -= count;
+                        code = rest;
+                    }
                     2 => propagate_fixed::<2>(&mut code, &mut j, work),
                     3 => propagate_fixed::<3>(&mut code, &mut j, work),
                     4 => propagate_fixed::<4>(&mut code, &mut j, work),
+                    6 => propagate_fixed::<6>(&mut code, &mut j, work),
                     _ => {
                         j -= 1;
                         scatter(&mut code, work, work[j]);
@@ -519,8 +539,45 @@ mod tests {
     }
 
     #[test]
+    fn shifted_definitions_preserve_imports_overlaps_and_dependencies() {
+        // Four sources can be read together. A longer run would
+        // overwrite a source that still needs to be read.
+        for count in 1..=12 {
+            let mut raw = Vec::new();
+            let end = 18 + count;
+            for i in (18..end).rev() {
+                raw.extend([3, i - 4, i - 5, i + count]);
+            }
+            let mut code = Vec::new();
+            super::super::compile::encode_runs(&raw, end as usize, &mut code);
+            if count >= 4 {
+                assert_eq!(&code[..2], &[RUN | 3, 4]);
+            }
+            let block = Block {
+                slots: 0..17,
+                gate: 0,
+                product: 0,
+                derived: 0..count as usize,
+                imports: vec![(0, 1); count as usize],
+                gates: vec![],
+                definitions: vec![code.into()],
+            };
+            let mut expected: Vec<_> = (0..end + count).map(|i| F::from_bits(1 << i)).collect();
+            let mut actual = expected.clone();
+            for (k, row) in raw.chunks_exact(4).enumerate() {
+                let weight = expected[end as usize - k - 1];
+                for &dst in &row[1..] {
+                    expected[dst as usize] += weight;
+                }
+            }
+            block.propagate(&mut actual);
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
     fn grouped_xors_read_updated_weights_across_runs_and_tails() {
-        for arity in 2..=4 {
+        for arity in [2, 3, 4, 6] {
             for count in 1..=9 {
                 let mut forms = Vec::new();
                 // Each definition contributes to the very next weight read.

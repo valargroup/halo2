@@ -60,3 +60,5 @@ struct Block {
 }
 
 const PRODUCT: u32 = 1 << 31;
+// The high bit is free on definition lengths, which never mark a product.
+const RUN: u32 = 1 << 31;

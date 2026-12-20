@@ -1,7 +1,7 @@
 //! Translate the checked circuit into shared pages of block-local instructions.
 
 use super::super::{Affine, BinaryCircuit, Wire};
-use super::{Block, Boundary, Plan, PRODUCT};
+use super::{Block, Boundary, Plan, PRODUCT, RUN};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -100,7 +100,7 @@ fn shared_sum(
 
 // Reuse a previous definition whose interior matches the current XOR.
 // If old = a + shared + b, the same shared terms can be read as old+a+b.
-// Retain both endpoints and any constant, even when terms cancel.
+// Retain both endpoints. Equal constant bits cancel each other.
 fn shorten(
     code: &mut Vec<u32>,
     form: &[u32],
@@ -115,14 +115,18 @@ fn shorten(
                 continue;
             };
             let head = 1 + usize::from(previous[0] == 0);
-            let len = start + head + 2 + tail;
+            let constant = start != head;
+            let len = 4 + tail + usize::from(constant);
             if old >= register || len >= form.len() {
                 continue;
             }
             code.push(len as u32);
-            code.extend_from_slice(&form[..start]);
+            if constant {
+                code.push(0);
+            }
+            code.push(form[start - 1]);
             code.push(old);
-            code.extend_from_slice(&previous[..head]);
+            code.push(previous[head - 1]);
             code.push(previous[previous.len() - 1]);
             code.extend_from_slice(&form[end..]);
             return;
@@ -130,6 +134,38 @@ fn shorten(
     }
     code.push(form.len() as u32);
     code.extend_from_slice(form);
+}
+
+// Consecutive definitions often target the same columns, each shifted
+// down by one register. Transpose the run only if none of those writes
+// can change another source in the run. Destinations can overlap.
+pub(super) fn encode_runs(mut page: &[u32], mut end: usize, code: &mut Vec<u32>) {
+    while !page.is_empty() {
+        let width = page[0] as usize;
+        let stride = 1 + width;
+        let first = &page[1..stride];
+        let mut count = 1;
+        for row in page[stride..].chunks_exact(stride) {
+            if row[0] != page[0]
+                || !first.iter().zip(&row[1..]).all(|(&high, &low)| {
+                    high.checked_sub(count as u32) == Some(low)
+                        && ((high as usize) < end - count - 1 || low as usize >= end)
+                })
+            {
+                break;
+            }
+            count += 1;
+        }
+        let (run, rest) = page.split_at(count * stride);
+        if count >= 4 && width != 0 {
+            code.extend([RUN | width as u32, count as u32]);
+            code.extend_from_slice(first);
+        } else {
+            code.extend_from_slice(run);
+        }
+        end -= count;
+        page = rest;
+    }
 }
 
 impl Plan {
@@ -243,10 +279,15 @@ impl Plan {
                 }
             }
             let mut definitions = Vec::new();
+            let mut page = Vec::new();
+            let mut end = base + derived.len();
             for (i, range) in ranges.into_iter().rev().enumerate() {
                 let register = (base + derived.len() - 1 - i) as u32;
-                shorten(&mut code, &raw[range], register, &shared);
+                shorten(&mut page, &raw[range], register, &shared);
                 if (i + 1) % PAGE == 0 || i + 1 == derived.len() {
+                    encode_runs(&page, end, &mut code);
+                    page.clear();
+                    end = register as usize;
                     definitions.push(intern(&mut pool, &mut code));
                 }
             }
