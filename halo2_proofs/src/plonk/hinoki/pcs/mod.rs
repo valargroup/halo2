@@ -311,6 +311,7 @@ pub(super) struct MaskedCircuit<'a> {
 }
 
 impl Opening<'_> {
+    #[inline(never)]
     fn masked_binary_claim(
         &self,
         exchange: &mut Exchange<'_>,
@@ -434,6 +435,7 @@ impl Opening<'_> {
 
 /// Each term is a factored row-by-column coefficient table. All weights are
 /// derived from earlier challenges, public inputs and already bound messages.
+#[inline(never)]
 fn batch<'a>(
     exchange: &mut Exchange<'_>,
     mut arithmetic: SumClaimGf<'a>,
