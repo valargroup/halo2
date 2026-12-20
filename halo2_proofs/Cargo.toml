@@ -63,6 +63,9 @@ tracing.workspace = true
 blake2b_simd.workspace = true
 blake3 = { workspace = true, optional = true }
 maybe-rayon.workspace = true
+# Low-memory device key: zstd frames, encoded on the host and decoded in pure Rust.
+ruzstd = { version = "0.8", default-features = false, optional = true }
+zstd = { version = "0.13", optional = true }
 
 # Developer tooling dependencies
 plotters = { workspace = true, optional = true }
@@ -108,7 +111,7 @@ unstable-verifier-fingerprint = []
 # Capture-only tooling for recording keygen layouts and rendering reproducible circuit fixtures.
 unstable-circuit-fixtures = []
 # Experimental sumcheck backend over Pallas with BitZ + BEEP openings.
-unstable-hinoki = ["dep:blake3", "dep:rand"]
+unstable-hinoki = ["dep:blake3", "dep:rand", "dep:ruzstd", "dep:zstd"]
 # Add flags for in-development features above this line.
 
 [lib]
