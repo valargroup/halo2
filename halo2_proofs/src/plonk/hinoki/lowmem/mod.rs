@@ -4,6 +4,9 @@
 //! and its proofs are byte-identical to [`HinokiKey`]'s given the same
 //! randomness, so the unmodified verifier accepts them.
 
+pub(in crate::plonk::hinoki) mod compact;
+pub(in crate::plonk::hinoki) use compact::CompactBinary;
+
 use pasta_curves::pallas::Base as Fp;
 
 use crate::plonk::Circuit;
@@ -144,7 +147,9 @@ impl std::fmt::Debug for DeviceKey {
 impl HinokiKey {
     /// Convert a compiled key into its device form.
     pub fn into_device(self) -> DeviceKey {
-        DeviceKey { key: self }
+        let mut key = self;
+        key.relation.binary.compact();
+        DeviceKey { key }
     }
 }
 

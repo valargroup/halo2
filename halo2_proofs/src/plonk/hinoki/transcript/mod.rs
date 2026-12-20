@@ -28,6 +28,7 @@ impl Blake3Transcript {
     }
 
     pub(super) fn fill_sampling_bytes(&mut self, bytes: &mut [u8]) {
+        // The header, one output block per 64 bytes, and the absorbed output.
         self.0
             .update(&[1])
             .update(&(bytes.len() as u64).to_le_bytes());

@@ -63,6 +63,9 @@ tracing.workspace = true
 blake2b_simd.workspace = true
 blake3 = { workspace = true, optional = true }
 maybe-rayon.workspace = true
+# Low-memory device key: zstd frames, encoded on the host and decoded in pure Rust.
+ruzstd = { version = "0.8", default-features = false }
+zstd = "0.13"
 
 # Developer tooling dependencies
 plotters = { workspace = true, optional = true }
