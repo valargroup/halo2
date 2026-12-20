@@ -3,6 +3,13 @@
 //! [`DeviceKey`] keeps only what the prover needs and regenerates the rest,
 //! and its proofs are byte-identical to [`HinokiKey`]'s given the same
 //! randomness, so the unmodified verifier accepts them.
+//!
+//! A device build (`cfg(hinoki_device)`) compiles this crate's Hinoki sources
+//! inside a crate whose `hinoki` module supplies its hooks: `clmul64` and
+//! `f128_mul` for field products, `image_cache_buffers` and
+//! `with_schedule_frame` for memory it lends the prover, and `fill_random`,
+//! which fills a seed from a cryptographically secure generator and returns
+//! `false` when it can't, so the proof fails instead of using a weak seed.
 
 pub(in crate::plonk::hinoki) mod compact;
 pub(in crate::plonk::hinoki) use compact::CompactBinary;
@@ -272,6 +279,22 @@ impl DeviceKey {
     #[cfg(feature = "device-key")]
     pub fn to_bytes(&self) -> Vec<u8> {
         postcard::to_allocvec(&self.key).expect("the key serializes")
+    }
+
+    /// Moves the binary schedule's zstd frames out of the key, in the form a
+    /// device build reads them back in from: the frame count, each frame's
+    /// length and the frames, lengths as little-endian `u32`. A device build
+    /// takes the frames from its own store rather than the key, so it can
+    /// drop them while the prover isn't walking the schedule.
+    #[cfg(all(feature = "device-key", not(hinoki_device)))]
+    pub fn take_schedule_frames(&mut self) -> Vec<u8> {
+        self.key
+            .relation
+            .binary
+            .compact
+            .as_mut()
+            .expect("a device key's schedule is compact")
+            .take_frames()
     }
 
     /// The transcript domain the key's proofs bind.

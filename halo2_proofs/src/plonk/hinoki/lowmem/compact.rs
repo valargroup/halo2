@@ -522,6 +522,30 @@ impl CompactBinary {
             + self.product_gates.capacity()
     }
 
+    /// Moves the schedule's zstd frames out, as the frame count, each frame's
+    /// length and the frames, all lengths little-endian `u32`, leaving the
+    /// chunks without frames. See [`super::DeviceKey::take_schedule_frames`].
+    #[cfg(all(feature = "device-key", not(hinoki_device)))]
+    pub(in crate::plonk::hinoki) fn take_frames(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(
+            &u32::try_from(self.chunks.len())
+                .expect("chunk count fits u32")
+                .to_le_bytes(),
+        );
+        for chunk in &self.chunks {
+            out.extend_from_slice(
+                &u32::try_from(chunk.frame.len())
+                    .expect("frame fits u32")
+                    .to_le_bytes(),
+            );
+        }
+        for chunk in &mut self.chunks {
+            out.extend_from_slice(&std::mem::take(&mut chunk.frame));
+        }
+        out
+    }
+
     /// Gate indices of the product gates, in order.
     pub(in crate::plonk::hinoki) fn product_gates(&self) -> impl Iterator<Item = usize> + '_ {
         let mut reader = Reader::new(&self.product_gates);
@@ -539,10 +563,18 @@ impl CompactBinary {
         if scratch.raw.len() < len {
             scratch.raw.resize(len, 0);
         }
-        let written = scratch
-            .decoder
-            .decode_all(&chunk.frame, &mut scratch.raw[..len])
-            .expect("the key's own zstd frame decodes");
+        let mut decode = |frame: &[u8]| {
+            scratch
+                .decoder
+                .decode_all(frame, &mut scratch.raw[..len])
+                .expect("the key's own zstd frame decodes")
+        };
+        // A device key keeps its frames apart, so they can leave memory
+        // while the prover isn't walking the schedule.
+        #[cfg(hinoki_device)]
+        let written = crate::hinoki::with_schedule_frame(index, decode);
+        #[cfg(not(hinoki_device))]
+        let written = decode(&chunk.frame);
         assert_eq!(written, len);
         let raw = &scratch.raw[..len];
         let steps = &mut scratch.steps;
