@@ -223,6 +223,32 @@ pub(super) fn encode_runs(mut page: &[u32], mut end: usize, code: &mut Vec<u32>)
     }
 }
 
+// A run consists of shared sums on the left, with the previous output
+// as the carry. Each step advances all four registers by one. The
+// marked output zero is available as a tag because outputs are slots.
+fn append_short(code: &mut Vec<u32>, previous: Option<usize>, short: [u32; 4]) -> Option<usize> {
+    let [out, a, sum, carry] = short;
+    if a & PRODUCT == 0 || sum & PRODUCT != 0 || carry.checked_add(1) != Some(out & !PRODUCT) {
+        code.extend(short);
+        return None;
+    }
+    if let Some(start) = previous {
+        let (count, first, x, s) = match code[start..] {
+            [PRODUCT, count, first, x, s] => (count, first, x, s),
+            [first, x, s, _] => (1, first & !PRODUCT, x & !PRODUCT, s),
+            _ => unreachable!("previous carry ends at the next instruction"),
+        };
+        if first + count == out & !PRODUCT && x + count == a & !PRODUCT && s + count == sum {
+            code.truncate(start);
+            code.extend([PRODUCT, count + 1, first, x, s]);
+            return Some(start);
+        }
+    }
+    let start = code.len();
+    code.extend(short);
+    Some(start)
+}
+
 impl Plan {
     // Leave exceptionally wide circuits on the original evaluator if a local
     // register or form length cannot be represented in the compact format.
@@ -310,6 +336,7 @@ impl Plan {
             let mut lookup = Vec::new();
             let mut code = Vec::new();
             let mut gates = Vec::new();
+            let mut previous = None;
             let range = from.gates..to.gates;
             for (i, (g, factors)) in c.gates_in(range.clone()).1.enumerate() {
                 let start = code.len();
@@ -319,6 +346,7 @@ impl Plan {
                     &g.linear,
                     if factors.is_some() { PRODUCT } else { 0 },
                 )?;
+                let last = previous.take();
                 if let Some([a, b]) = factors {
                     form(&mut code, a, 0)?;
                     form(&mut code, b, 0)?;
@@ -326,11 +354,12 @@ impl Plan {
                         .or_else(|| shared_sum(&code[start..], &sums, &mut lookup))
                     {
                         code.truncate(start);
-                        code.extend(short);
+                        previous = append_short(&mut code, last, short);
                     }
                 }
                 if (i + 1) % PAGE == 0 || i + 1 == range.len() {
                     gates.push(intern(&mut pool, &mut code));
+                    previous = None;
                 }
             }
             let mut definitions = Vec::new();

@@ -271,9 +271,37 @@ impl Block {
         for page in &self.gates {
             let mut code = &page[..];
             while !code.is_empty() {
-                // Each marked instruction is exactly four words. Never
-                // read through a generic instruction or a page boundary.
-                if code.len() >= 8 && code[0] & PRODUCT != 0 && code[4] & PRODUCT != 0 {
+                if code[0] == PRODUCT {
+                    let count = code[1] as usize;
+                    let out = code[2] as usize;
+                    let a = code[3] as usize;
+                    let sum = code[4] as usize;
+                    assert!(
+                        work.len() >= out + count
+                            && work.len() >= a + count
+                            && work.len() >= sum + count
+                    );
+                    // Merge each output weight into the next carry update.
+                    // The first carry and the final output occur just once.
+                    let mut previous = F::ZERO;
+                    for k in 0..count {
+                        let g = gate(i + k);
+                        let l = product(p + k);
+                        let r = g * l;
+                        work[out - 1 + k] += previous + l + r;
+                        previous = g;
+                        work[a + k] += g + r;
+                        work[sum + k] += l;
+                    }
+                    work[out + count - 1] += previous;
+                    i += count;
+                    p += count;
+                    code = &code[5..];
+                    continue;
+                }
+                // Only pair single compact instructions. A run or a
+                // generic instruction can also start at the next word.
+                if code.len() >= 8 && code[0] > PRODUCT && code[4] > PRODUCT {
                     let g = [gate(i), gate(i + 1)];
                     let l = [product(p), product(p + 1)];
                     let r = independent_products(g, l);
@@ -503,6 +531,45 @@ mod tests {
         // The right weight is 2 * 4. Its contribution to the carry
         // cancels the second gate's weight.
         assert_eq!(actual, [0, 12, 12, 12, 12, 12, 12, 12, 0, 6, 12, 0, 2, 8]);
+    }
+
+    #[test]
+    fn consecutive_carries_match_single_gates_across_pages() {
+        let mut builder = BinaryCircuit::builder();
+        let inputs: Vec<_> = (0..136).map(|_| builder.input().unwrap()).collect();
+        let mut carry = inputs[135].clone();
+        for i in 0..67 {
+            let a = inputs[i].clone();
+            let left = a
+                .clone()
+                .xor(&inputs[i + 67])
+                .unwrap()
+                .xor(&inputs[134])
+                .unwrap();
+            let right = a.clone().xor(&carry).unwrap();
+            builder.derive(left.clone().xor(&carry).unwrap()).unwrap();
+            carry = builder.assign(a, Some([left, right])).unwrap();
+        }
+        builder.assign(carry, None).unwrap();
+        builder.projection_boundary();
+        let circuit = builder.build();
+        let plan = circuit.projection.as_ref().unwrap();
+        let b = &plan.blocks[0];
+        assert_eq!(&b.gates[0][..2], &[PRODUCT, 64]);
+        assert_eq!(&b.gates[1][..2], &[PRODUCT, 3]);
+        let mut actual = vec![F::ONE; b.work_len()];
+        let mut expected = actual.clone();
+        let g = |i: usize| F::from_bits((i + 17) as u128);
+        let l = |i: usize| F::from_bits((i * 3 + 7) as u128);
+        b.evaluate(&mut actual, &g, &l);
+        for i in 0..67 {
+            let k = i as u32;
+            let single = [PRODUCT | (137 + k), PRODUCT | (1 + k), 205 + k, 136 + k];
+            add_compact(&mut expected, &single, g(i), l(i), g(i) * l(i));
+        }
+        expected[204] += g(67);
+        expected[203] += g(67);
+        assert_eq!(actual, expected);
     }
 
     #[test]
