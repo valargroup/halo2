@@ -60,6 +60,14 @@ pub(in crate::plonk::hinoki) enum Step {
     },
 }
 
+/// The buffers one walk of the schedule reuses for each chunk it decodes.
+#[derive(Default)]
+struct Scratch {
+    steps: Steps,
+    raw: Vec<u8>,
+    decoder: ruzstd::decoding::FrameDecoder,
+}
+
 /// A decoded chunk.
 #[derive(Default)]
 pub(in crate::plonk::hinoki) struct Steps {
@@ -485,14 +493,20 @@ impl CompactBinary {
         })
     }
 
-    fn decode(&self, index: usize, steps: &mut Steps, raw: &mut Vec<u8>) {
+    fn decode(&self, index: usize, scratch: &mut Scratch) {
         let chunk = &self.chunks[index];
-        raw.clear();
-        raw.resize(chunk.raw as usize, 0);
-        let written = ruzstd::decoding::FrameDecoder::new()
-            .decode_all(&chunk.frame, raw)
+        let len = chunk.raw as usize;
+        // Decoding overwrites the buffer, so it is zeroed only when it grows.
+        if scratch.raw.len() < len {
+            scratch.raw.resize(len, 0);
+        }
+        let written = scratch
+            .decoder
+            .decode_all(&chunk.frame, &mut scratch.raw[..len])
             .expect("the key's own zstd frame decodes");
-        assert_eq!(written, raw.len());
+        assert_eq!(written, len);
+        let raw = &scratch.raw[..len];
+        let steps = &mut scratch.steps;
         steps.clear();
         let mut reader = Reader { bytes: raw, at: 0 };
         let mut predictor = Predictor::default();
@@ -599,24 +613,22 @@ impl CompactBinary {
 
     /// Visit every step in evaluation order.
     pub(in crate::plonk::hinoki) fn for_each_forward(&self, mut visit: impl FnMut(&Steps, Step)) {
-        let mut steps = Steps::default();
-        let mut raw = Vec::new();
+        let mut scratch = Scratch::default();
         for chunk in 0..self.chunks.len() {
-            self.decode(chunk, &mut steps, &mut raw);
-            for &step in &steps.steps {
-                visit(&steps, step);
+            self.decode(chunk, &mut scratch);
+            for &step in &scratch.steps.steps {
+                visit(&scratch.steps, step);
             }
         }
     }
 
     /// Visit every step in reverse evaluation order.
     pub(in crate::plonk::hinoki) fn for_each_backward(&self, mut visit: impl FnMut(&Steps, Step)) {
-        let mut steps = Steps::default();
-        let mut raw = Vec::new();
+        let mut scratch = Scratch::default();
         for chunk in (0..self.chunks.len()).rev() {
-            self.decode(chunk, &mut steps, &mut raw);
-            for &step in steps.steps.iter().rev() {
-                visit(&steps, step);
+            self.decode(chunk, &mut scratch);
+            for &step in scratch.steps.steps.iter().rev() {
+                visit(&scratch.steps, step);
             }
         }
     }
