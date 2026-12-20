@@ -846,7 +846,13 @@ mod tests {
                 .map(|_| builder.input().unwrap())
                 .collect();
             builder.projection_boundary();
-            let count = rng.random_range(0..=96);
+            // Include large dependency graphs with hundreds of uneven
+            // blocks as well as the small and empty cases.
+            let count = if (1..=4).contains(&seed) {
+                rng.random_range(1536..=2048)
+            } else {
+                rng.random_range(0..=96)
+            };
             for _ in 0..count {
                 let mut pick = || wires[rng.random_range(0..wires.len())].clone();
                 let (a, b, c) = (pick(), pick(), pick());
@@ -895,7 +901,7 @@ mod tests {
             };
             let (expected, constant) = transpose(&evaluation);
             let rows = eq_table(&coordinates(4));
-            let cols = eq_table(&coordinates(3));
+            let cols = eq_table(&coordinates(if count > 96 { 8 } else { 3 }));
             let start = rng.random_range(0..rows.len());
             let point: Vec<_> = (start..start + circuit.bits)
                 .map(|i| rows[i % rows.len()] * cols[i / rows.len()])

@@ -1,6 +1,6 @@
 //! Evaluate gate weights independently, then substitute derived forms in dependency order.
 
-use super::{Block, Plan, PRODUCT};
+use super::{Block, Plan, MAX_BATCH, PRODUCT};
 use crate::plonk::hinoki::binary_field::{independent_products, F128 as F};
 
 /// The serial path stores blocks in reverse order. Parallel batches use
@@ -13,12 +13,12 @@ pub(in crate::plonk::hinoki) struct ProjectedSlots<'a> {
 
 impl ProjectedSlots<'_> {
     pub(in crate::plonk::hinoki) fn len(&self) -> usize {
-        self.plan.0.last().map_or(0, |block| block.slots.end)
+        self.plan.blocks.last().map_or(0, |block| block.slots.end)
     }
 
     pub(in crate::plonk::hinoki) fn ordered(&self) -> impl Iterator<Item = &[F]> {
         self.plan
-            .0
+            .blocks
             .iter()
             .enumerate()
             .filter(|(_, block)| !block.slots.is_empty())
@@ -39,23 +39,23 @@ impl Plan {
         product: impl Fn(usize) -> F + Sync,
     ) -> (ProjectedSlots<'_>, F) {
         let workers = crate::multicore::current_num_threads();
-        if workers > 1 && self.0.len() > 1 {
+        if workers > 1 && self.blocks.len() > 1 {
             return self.parallel(&gate, &product, workers);
         }
-        let bits = self.0.last().map_or(0, |b| b.slots.end);
+        let bits = self.blocks.last().map_or(0, |b| b.slots.end);
         // Keep finished slots in the prefix and reuse the tail for temporary
         // registers. The local constant overlaps the last completed slot.
         let capacity = self
-            .0
+            .blocks
             .iter()
             .map(|block| bits - block.slots.end + block.work_len())
             .max()
             .unwrap_or(1);
         let mut buffer = Vec::with_capacity(capacity);
         buffer.push(F::ZERO);
-        let mut pending = vec![Vec::new(); self.0.len()];
+        let mut pending = vec![Vec::new(); self.blocks.len()];
         let mut constant = F::ZERO;
-        for (i, block) in self.0.iter().enumerate().rev() {
+        for (i, block) in self.blocks.iter().enumerate().rev() {
             let start = bits - block.slots.end;
             buffer.truncate(start + 1);
             buffer.resize(start + block.work_len(), F::ZERO);
@@ -86,22 +86,22 @@ impl Plan {
     ) -> (ProjectedSlots<'_>, F) {
         use maybe_rayon::prelude::*;
         // Bound scratch space for the two overlapping batches.
-        const MAX_BATCH: usize = 8;
-        let width = workers.min(MAX_BATCH).min(self.0.len());
+        let width = workers.min(MAX_BATCH).min(self.blocks.len());
         let batches = self.batches(width);
+        let incoming = self.incoming();
         // A short batch leaves unused lanes untouched. Size each lane for its
         // own finished prefix plus one block's temporary registers.
         let mut sizes = vec![(0, 0); 2 * width];
         for (round, batch) in batches.iter().enumerate() {
             let start = (round % 2) * width;
             for (&i, (used, capacity)) in batch.iter().zip(&mut sizes[start..]) {
-                let block = &self.0[i];
+                let block = &self.blocks[i];
                 *capacity = (*capacity).max(*used + block.work_len());
                 *used += 1 + block.slots.len();
             }
         }
         let mut buffer = vec![F::ZERO; sizes.iter().map(|&(_, cap)| cap).sum()];
-        let mut offsets = vec![0; self.0.len()];
+        let mut offsets = vec![0; self.blocks.len()];
         let mut remaining = buffer.as_mut_slice();
         let mut lanes = Vec::with_capacity(sizes.len());
         let mut base = 0;
@@ -112,7 +112,11 @@ impl Plan {
             remaining = tail;
         }
         let (mut ready, mut next) = lanes.split_at_mut(width);
-        let mut pending = vec![Vec::<(usize, F)>::new(); self.0.len()];
+        // Each block publishes just its cross-block weights before its
+        // scratch registers are reused. Completed slots stay in the buffer.
+        let exports: Vec<std::sync::OnceLock<Box<[F]>>> =
+            self.blocks.iter().map(|_| Default::default()).collect();
+        let mut finished = Vec::with_capacity(self.blocks.len());
         let mut constant = F::ZERO;
         let evaluate = |batch: &[usize], lanes: &mut [(&mut [F], usize)]| {
             lanes[..batch.len()]
@@ -120,56 +124,59 @@ impl Plan {
                 .enumerate()
                 .for_each(|(lane, (tail, _))| {
                     let i = batch[lane];
-                    let block = &self.0[i];
+                    let block = &self.blocks[i];
                     let work = &mut tail[..block.work_len()];
                     work.fill(F::ZERO);
                     block.evaluate(work, gate, product);
                 });
         };
-        let mut finish = |batch: &[usize], lanes: &mut [(&mut [F], usize)]| {
+        let finish = |batch: &[usize], lanes: &mut [(&mut [F], usize)]| {
             lanes[..batch.len()]
                 .par_iter_mut()
                 .enumerate()
                 .for_each(|(lane, (tail, _))| {
                     let i = batch[lane];
-                    let block = &self.0[i];
+                    let block = &self.blocks[i];
                     let work = &mut tail[..block.work_len()];
-                    block.substitute(work, &pending[i]);
+                    for update in &incoming[i].derived {
+                        let weights = exports[update.source].get().expect("earlier batch");
+                        work[update.register] += weights[update.index];
+                    }
+                    block.propagate(work);
+                    let weights = &work[block.imports_start()..];
+                    exports[i]
+                        .set(weights.into())
+                        .expect("one writer per block");
                 });
-
-            // Consume the whole batch before routing any contributions. One
-            // block may still contribute to another slot in this batch.
-            for &i in batch {
-                pending[i].clear();
+        };
+        evaluate(&batches[0], ready);
+        for (round, batch) in batches.iter().enumerate() {
+            if let Some(following) = batches.get(round + 1) {
+                crate::multicore::join(|| finish(batch, ready), || evaluate(following, next));
+            } else {
+                finish(batch, ready);
             }
-            for (&i, (tail, position)) in batch.iter().zip(lanes) {
-                let block = &self.0[i];
-                constant += block.export(tail, &mut pending);
+            for (&i, (tail, position)) in batch.iter().zip(ready.iter_mut()) {
+                let block = &self.blocks[i];
+                constant += tail[0];
                 offsets[i] = *position + 1;
                 let keep = 1 + block.slots.len();
-                *tail = std::mem::take(tail).split_at_mut(keep).1;
+                let (output, rest) = std::mem::take(tail).split_at_mut(keep);
+                *tail = rest;
+                finished.push((i, output));
                 *position += keep;
             }
-        };
-        let mut batches = batches.iter();
-        let mut batch = batches.next().unwrap();
-        evaluate(batch, ready);
-        for following in batches {
-            crate::multicore::join(|| finish(batch, ready), || evaluate(following, next));
             std::mem::swap(&mut ready, &mut next);
-            batch = following;
         }
-        finish(batch, ready);
 
-        // Every derived register was consumed in dependency order. Only
-        // contributions to finished slots can remain, including within a batch.
-        for (i, updates) in pending.into_iter().enumerate() {
-            let start = offsets[i];
-            let slots = &mut buffer[start..start + self.0[i].slots.len()];
-            for (register, weight) in updates {
-                slots[register - 1] += weight;
+        // Final slots feed no substitutions. Gather even same-batch updates
+        // here, once every source is available.
+        finished.into_par_iter().for_each(|(i, output)| {
+            for update in &incoming[i].slots {
+                let weights = exports[update.source].get().expect("completed block");
+                output[update.register] += weights[update.index];
             }
-        }
+        });
         (
             ProjectedSlots {
                 plan: self,
@@ -234,19 +241,11 @@ impl Block {
     // Gate evaluation only adds public weights, so it can run before the
     // later blocks finish. Substitution must see all their contributions.
     fn finish(&self, index: usize, work: &mut [F], pending: &mut [Vec<(usize, F)>]) -> F {
-        self.substitute(work, &std::mem::take(&mut pending[index]));
-        self.export(work, pending)
-    }
-
-    fn substitute(&self, work: &mut [F], updates: &[(usize, F)]) {
-        for &(register, weight) in updates {
+        for (register, weight) in std::mem::take(&mut pending[index]) {
             work[register] += weight;
         }
         self.propagate(work);
-    }
-
-    fn export(&self, work: &[F], pending: &mut [Vec<(usize, F)>]) -> F {
-        let imports = &work[self.imports_start()..self.work_len()];
+        let imports = &work[self.imports_start()..];
         for (&(owner, register), &weight) in self.imports.iter().zip(imports) {
             pending[owner].push((register, weight));
         }
@@ -375,6 +374,35 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "multicore")]
+    fn concurrent_projections_share_schedules_but_keep_their_weights_private() {
+        let mut builder = BinaryCircuit::builder();
+        let x = builder.input().unwrap();
+        let mut previous = x.clone();
+        for _ in 0..64 {
+            builder.projection_boundary();
+            let sum = builder.derive(previous.xor(&x).unwrap()).unwrap();
+            builder.assign(sum.clone(), None).unwrap();
+            previous = sum;
+        }
+        let circuit = builder.build();
+        let plan = circuit.projection.as_ref().unwrap();
+        let run = |width, seed: u128| {
+            let gate = |i: usize| F::from_bits(seed + i as u128);
+            let (slots, constant) = plan.parallel(&gate, &|_| unreachable!(), width);
+            (
+                slots.ordered().flatten().copied().collect::<Vec<_>>(),
+                constant,
+            )
+        };
+        let (first, second) = crate::multicore::join(|| run(4, 1), || run(4, 123));
+        assert_ne!(first, second);
+        assert_eq!(first, run(2, 1));
+        assert_eq!(second, run(16, 123));
+        assert!(std::ptr::eq(plan.batches(4), plan.batches(4)));
+    }
+
+    #[test]
     fn reused_lanes_keep_earlier_outputs_across_empty_slot_ranges() {
         let mut builder = BinaryCircuit::builder();
         let x = builder.input().unwrap();
@@ -488,7 +516,7 @@ mod tests {
                 }
                 builder.projection_boundary();
                 let circuit = builder.build();
-                let block = &circuit.projection.as_ref().unwrap().0[0];
+                let block = &circuit.projection.as_ref().unwrap().blocks[0];
                 assert_ne!(block.gates[0][0] & PRODUCT, 0);
                 let mut actual = vec![F::ZERO; block.work_len()];
                 block.evaluate(&mut actual, &gate, &product);
@@ -525,9 +553,9 @@ mod tests {
         // Use the old layout. Every block gets fresh scratch registers and
         // copies just its committed slots to their natural circuit positions.
         let mut expected = vec![F::ZERO; circuit.bits];
-        let mut pending = vec![Vec::new(); plan.0.len()];
+        let mut pending = vec![Vec::new(); plan.blocks.len()];
         let mut constant = F::ZERO;
-        for (i, block) in plan.0.iter().enumerate().rev() {
+        for (i, block) in plan.blocks.iter().enumerate().rev() {
             let mut work = vec![F::ZERO; block.work_len()];
             block.evaluate(&mut work, &gate, &product);
             constant += block.finish(i, &mut work, &mut pending);
