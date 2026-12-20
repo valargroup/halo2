@@ -3,7 +3,7 @@
 
 mod beep;
 #[cfg(all(test, feature = "device-key"))]
-pub(in crate::plonk::hinoki) use beep::with_fixed_randomness;
+pub(in crate::plonk::hinoki) use {beep::with_fixed_randomness, bitz::with_image_cache};
 pub(super) mod bitz;
 mod commitment;
 mod gkr;

@@ -1,6 +1,9 @@
 use super::super::{HinokiKey, HinokiProof, OpeningProfile, Relation};
 #[cfg(feature = "device-key")]
-use crate::plonk::hinoki::{pcs::with_fixed_randomness, DeviceKey};
+use crate::plonk::hinoki::{
+    pcs::{with_fixed_randomness, with_image_cache},
+    DeviceKey,
+};
 use crate::{
     circuit::{Layouter, SimpleFloorPlanner, Value},
     plonk::{
@@ -420,6 +423,25 @@ fn device_key_bytes_reject_another_version_domain_or_a_trailing_byte() {
     assert!(DeviceKey::from_bytes(&bytes, b"another domain").is_none());
     let trailing = [&bytes[..], &[0]].concat();
     assert!(DeviceKey::from_bytes(&trailing, domain).is_none());
+}
+
+/// Capacities of the buffers the image cache test lends, odd and empty ones
+/// among them, so the cached rows stop partway through a buffer.
+#[cfg(feature = "device-key")]
+const IMAGE_CACHE_CAPACITIES: &[usize] = &[3, 0, 1001, 7];
+
+// With buffers lent for its BitZ row images, as a device build lends them,
+// a device key still proves as the stock key.
+#[cfg(feature = "device-key")]
+#[test]
+fn device_key_proves_as_the_stock_key_with_an_image_cache() {
+    let keys = DeviceKeys::new(words_key);
+    let (words, public, inputs) = words_witness();
+    let bytes = with_image_cache(IMAGE_CACHE_CAPACITIES, || {
+        keys.prove(&words, &[&public], &inputs)
+    })
+    .expect("a proof with cached row images");
+    assert!(keys.verify(&[&public], &bytes));
 }
 
 /// Bits per word of the word additions in [`chain_circuit`].

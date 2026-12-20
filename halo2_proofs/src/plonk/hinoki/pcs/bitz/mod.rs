@@ -8,6 +8,9 @@
 mod integer_folds;
 mod prime_fingerprints;
 
+#[cfg(all(test, feature = "device-key"))]
+pub(in crate::plonk::hinoki) use integer_folds::with_image_cache;
+
 use std::{num::NonZeroU32, time::Instant};
 
 use ff::{Field, FromUniformBytes, PrimeField};
