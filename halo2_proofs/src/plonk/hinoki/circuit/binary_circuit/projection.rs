@@ -1,4 +1,4 @@
-//! Optional reverse evaluation of the binary projection for a single worker.
+//! Optional reverse evaluation of the binary projection.
 //!
 //! Each block numbers its constant, witness slots, derived forms and imports
 //! in that order. Only the builder can create block boundaries. Every import
@@ -188,9 +188,13 @@ impl Plan {
 
     pub(in crate::plonk::hinoki) fn project(
         &self,
-        gate: impl Fn(usize) -> F,
-        product: impl Fn(usize) -> F,
+        gate: impl Fn(usize) -> F + Sync,
+        product: impl Fn(usize) -> F + Sync,
     ) -> (Vec<F>, F) {
+        let workers = crate::multicore::current_num_threads();
+        if workers > 1 && self.0.len() > 1 {
+            return self.parallel(&gate, &product, workers);
+        }
         let bits = self.0.last().map_or(0, |b| b.slots.end);
         let mut slots = vec![F::ZERO; bits];
         let mut pending = vec![Vec::new(); self.0.len()];
@@ -211,6 +215,69 @@ impl Plan {
                 pending[owner].push((index, weight));
             }
         }
+        (slots, constant)
+    }
+
+    // Each gate depends only on public weights. Only the reverse substitution
+    // has to wait for contributions from later blocks.
+    fn parallel(
+        &self,
+        gate: &(impl Fn(usize) -> F + Sync),
+        product: &(impl Fn(usize) -> F + Sync),
+        workers: usize,
+    ) -> (Vec<F>, F) {
+        use maybe_rayon::prelude::*;
+        let mut slots = vec![F::ZERO; self.0.last().unwrap().slots.end];
+        let mut pending = vec![Vec::new(); self.0.len()];
+        let width = workers.min(8).min(self.0.len());
+        let mut buffers = vec![Vec::new(); width];
+        let mut next = vec![Vec::new(); width];
+        let mut constant = F::ZERO;
+        let mut stop = self.0.len();
+        let evaluate = |blocks: &[Block], buffers: &mut [Vec<F>]| {
+            buffers[..blocks.len()]
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(i, work)| {
+                    let block = &blocks[i];
+                    work.clear();
+                    work.resize(
+                        1 + block.slots.len() + block.derived.len() + block.imports.len(),
+                        F::ZERO,
+                    );
+                    block.evaluate(work, gate, product);
+                });
+        };
+        let mut finish = |blocks: &[Block], buffers: &mut [Vec<F>]| {
+            stop -= blocks.len();
+            for (i, block) in blocks.iter().enumerate().rev() {
+                let work = &mut buffers[i];
+                for (index, weight) in std::mem::take(&mut pending[stop + i]) {
+                    work[index] += weight;
+                }
+                block.propagate(work);
+                constant += work[0];
+                slots[block.slots.clone()].copy_from_slice(&work[1..1 + block.slots.len()]);
+                let end = 1 + block.slots.len() + block.derived.len();
+                for (&(owner, index), &weight) in block.imports.iter().zip(&work[end..]) {
+                    pending[owner].push((index, weight));
+                }
+            }
+        };
+        // All workers may prepare the next batch, but only the consumer
+        // updates pending imports and writes the final slot vector.
+        let mut chunks = self.0.rchunks(width);
+        let mut ready = chunks.next().unwrap();
+        evaluate(ready, &mut buffers);
+        for blocks in chunks {
+            crate::multicore::join(
+                || finish(ready, &mut buffers),
+                || evaluate(blocks, &mut next),
+            );
+            std::mem::swap(&mut buffers, &mut next);
+            ready = blocks;
+        }
+        finish(ready, &mut buffers);
         (slots, constant)
     }
 }

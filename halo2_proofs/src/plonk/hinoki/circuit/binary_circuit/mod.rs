@@ -827,10 +827,12 @@ impl BinaryCircuitBuilder {
         self.circuit.bind_range(cell, start, wires.len())
     }
 
-    /// Opt into a prepared single-worker verifier and end its current block.
+    /// Opt into a prepared verifier and end its current block.
     ///
     /// Call between repeated subcircuits, such as hash compressions. Smaller
     /// blocks bound temporary storage but can require more cross-block reads.
+    /// With multiple workers the verifier can hold two batches of up to eight
+    /// blocks in scratch memory while processing their dependencies in order.
     /// Building the circuit stores an additional projection plan in memory.
     /// This does not affect the circuit digest, witness layout or proof bytes.
     /// Without any calls the verifier retains its ordinary forward evaluation.

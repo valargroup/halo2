@@ -396,7 +396,7 @@ impl<'a> BinaryEvaluation<'a> {
             .relation
             .projection
             .as_ref()
-            .filter(|_| self.eta != Gf::ZERO && crate::multicore::current_num_threads() == 1)
+            .filter(|_| self.eta != Gf::ZERO)
         else {
             let constant = self.constant();
             binary.evaluation = Some(self);
@@ -806,6 +806,17 @@ mod tests {
 
     #[test]
     fn prepared_projection_matches_forward_evaluation() {
+        compare_prepared_projection(|i| i == 68);
+    }
+
+    #[test]
+    fn prepared_projection_preserves_imports_across_batches() {
+        // Exercise reuse of both sets of buffers, including a short batch
+        // and edges back to the input and derived-only blocks.
+        compare_prepared_projection(|i| i % 7 == 2 || i % 13 == 0);
+    }
+
+    fn compare_prepared_projection(cut: impl Fn(usize) -> bool) {
         use crate::plonk::hinoki::BinaryWire;
 
         let mut builder = BinaryCircuitBuilder::new();
@@ -830,7 +841,7 @@ mod tests {
             };
             b = builder.assign(a.clone(), factors).unwrap();
             previous = next;
-            if i == 68 {
+            if cut(i) {
                 builder.projection_boundary();
             }
         }
@@ -859,10 +870,7 @@ mod tests {
             let expected = evaluation.evaluate(&point);
             let constant = evaluation.constant();
             let (mut binary, projected) = evaluation.deferred(3, None);
-            assert_eq!(
-                binary.slot_inverse.is_some(),
-                eta != Gf::ZERO && crate::multicore::current_num_threads() == 1
-            );
+            assert_eq!(binary.slot_inverse.is_some(), eta != Gf::ZERO);
             assert_eq!(projected, constant);
             binary.scale(Gf::from_bits(17));
             assert_eq!(
