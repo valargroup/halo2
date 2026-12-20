@@ -1,7 +1,7 @@
 //! Evaluate gate weights independently, then substitute derived forms in reverse order.
 
 use super::{Block, Plan, PRODUCT};
-use crate::plonk::hinoki::binary_field::F128 as F;
+use crate::plonk::hinoki::binary_field::{independent_products, F128 as F};
 
 impl Plan {
     pub(in crate::plonk::hinoki) fn project(
@@ -94,6 +94,34 @@ fn scatter(code: &mut &[u32], work: &mut [F], weight: F) -> bool {
     header & PRODUCT != 0
 }
 
+// Keep the updates in gate order. The two products are independent even
+// when their inputs or outputs contribute to the same register.
+#[inline(always)]
+fn add_compact(work: &mut [F], short: &[u32], g: F, l: F, r: F) {
+    work[(short[0] & !PRODUCT) as usize] += g;
+    work[short[1] as usize] += g + l + r;
+    work[short[2] as usize] += l;
+    work[short[3] as usize] += r;
+}
+
+// Read the current weight only after later definitions have contributed
+// to it, including when the dependency is inside a group of four.
+#[inline(always)]
+fn propagate_fixed<const N: usize>(code: &mut &[u32], j: &mut usize, work: &mut [F]) {
+    let stride = N + 1;
+    let grouped = code.len() >= 4 * stride && (1..4).all(|k| code[k * stride] == N as u32);
+    let count = if grouped { 4 } else { 1 };
+    let (run, rest) = code.split_at(count * stride);
+    for k in 0..count {
+        *j -= 1;
+        let weight = work[*j];
+        for s in 0..N {
+            work[run[k * stride + 1 + s] as usize] += weight;
+        }
+    }
+    *code = rest;
+}
+
 impl Block {
     fn imports_start(&self) -> usize {
         1 + self.slots.len() + self.derived.len()
@@ -123,17 +151,26 @@ impl Block {
         for page in &self.gates {
             let mut code = &page[..];
             while !code.is_empty() {
+                // Each marked instruction is exactly four words. Never
+                // read through a generic instruction or a page boundary.
+                if code.len() >= 8 && code[0] & PRODUCT != 0 && code[4] & PRODUCT != 0 {
+                    let g = [gate(i), gate(i + 1)];
+                    let l = [product(p), product(p + 1)];
+                    let r = independent_products(g, l);
+                    add_compact(work, &code[..4], g[0], l[0], r[0]);
+                    add_compact(work, &code[4..8], g[1], l[1], r[1]);
+                    i += 2;
+                    p += 2;
+                    code = &code[8..];
+                    continue;
+                }
                 let g = gate(i);
                 i += 1;
                 if code[0] & PRODUCT != 0 {
                     let l = product(p);
                     p += 1;
-                    let r = l * g;
                     let (short, rest) = code.split_at(4);
-                    work[(short[0] & !PRODUCT) as usize] += g;
-                    work[short[1] as usize] += g + l + r;
-                    work[short[2] as usize] += l;
-                    work[short[3] as usize] += r;
+                    add_compact(work, short, g, l, l * g);
                     code = rest;
                     continue;
                 }
@@ -154,8 +191,58 @@ impl Block {
         for page in &self.definitions {
             let mut code = &page[..];
             while !code.is_empty() {
-                j -= 1;
-                scatter(&mut code, work, work[j]);
+                match code[0] {
+                    2 => propagate_fixed::<2>(&mut code, &mut j, work),
+                    3 => propagate_fixed::<3>(&mut code, &mut j, work),
+                    4 => propagate_fixed::<4>(&mut code, &mut j, work),
+                    _ => {
+                        j -= 1;
+                        scatter(&mut code, work, work[j]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grouped_xors_read_updated_weights_across_runs_and_tails() {
+        for arity in 2..=4 {
+            for count in 1..=9 {
+                let mut forms = Vec::new();
+                // Each definition contributes to the very next weight read.
+                for k in (0..count).rev() {
+                    forms.push(arity);
+                    forms.push(8 + k);
+                    forms.extend(0..arity - 1);
+                }
+                let block = Block {
+                    slots: 0..5,
+                    gate: 0,
+                    product: 0,
+                    derived: 0..count as usize + 3,
+                    imports: vec![],
+                    gates: vec![],
+                    definitions: vec![forms.into(), vec![5, 0, 1, 2, 3, 4, 1, 2, 0].into()],
+                };
+                let mut reference: Vec<_> =
+                    (0..9 + count).map(|i| F::from_bits(1_u128 << i)).collect();
+                let mut grouped = reference.clone();
+                let mut j = reference.len();
+                for page in &block.definitions {
+                    let mut code = &page[..];
+                    while !code.is_empty() {
+                        j -= 1;
+                        let w = reference[j];
+                        scatter(&mut code, &mut reference, w);
+                    }
+                }
+                block.propagate(&mut grouped);
+                assert_eq!(grouped, reference);
             }
         }
     }
