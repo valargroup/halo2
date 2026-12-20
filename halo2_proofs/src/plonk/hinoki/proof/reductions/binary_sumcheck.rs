@@ -6,7 +6,7 @@ use crate::multicore::TheBestReduce;
 use crate::plonk::hinoki::{
     binary_field::{equality_table as eq_table, interpolate, ProductSum, F128 as Gf},
     circuit::{
-        binary_circuit::{Affine, Scheduled, Wire},
+        binary_circuit::{Affine, Wire},
         relation::{BoundBits, SeparatedBinary},
     },
     pcs::{CircuitMasks, Exchange, MaskState, MaskedCircuit, Shape, SumClaimGf},
@@ -558,19 +558,17 @@ impl StreamedProjection<'_> {
         let eta = self.evaluation.eta;
         let scale = self.scale;
         let mut live = crate::plonk::hinoki::lowmem::LiveMap::new(16);
-        let add =
-            |live: &mut crate::plonk::hinoki::lowmem::LiveMap, affine: &Affine, weight: Gf| {
-                relation.fold_wires(affine, (), |(), wire| match wire {
-                    Wire::Witness(slot) => live.add(slot, weight),
-                    Wire::Derived(index) => live.add(index | DERIVED, weight),
-                });
-            };
         let mut emit = |slot: u32, weight: Gf| {
             if weight != Gf::ZERO {
                 visit(self.placement.address(slot as usize), weight * scale);
             }
         };
-        if let Some(compact) = &relation.compact {
+        // Only a device key streams the projection, and its schedule is compact.
+        let compact = relation
+            .compact
+            .as_ref()
+            .expect("a device key's schedule is compact");
+        {
             use crate::plonk::hinoki::lowmem::compact::{Step, DERIVED as TAG};
             debug_assert_eq!(TAG, DERIVED);
             let add =
@@ -612,35 +610,6 @@ impl StreamedProjection<'_> {
                     ..
                 } => {
                     for slot in output..output + width + carry_width {
-                        emit(slot, live.take(slot));
-                    }
-                }
-            });
-        } else {
-            relation.walk_back(|step| match step {
-                Scheduled::Gate {
-                    index,
-                    gate,
-                    factors,
-                } => {
-                    let weight = weights.at(index);
-                    emit(gate.output, live.take(gate.output) + weight);
-                    add(&mut live, &gate.linear, weight);
-                    if let Some((product, [left, right])) = factors {
-                        let product_weight = products.at(product);
-                        add(&mut live, left, product_weight);
-                        add(&mut live, right, product_weight * (eta * weight));
-                    }
-                }
-                Scheduled::Derived { index, affine } => {
-                    let weight = live.take(index as u32 | DERIVED);
-                    if weight != Gf::ZERO {
-                        add(&mut live, affine, weight);
-                    }
-                }
-                Scheduled::Addition(addition) => {
-                    let start = addition.output;
-                    for slot in start..start + (addition.width + addition.carry_width) as u32 {
                         emit(slot, live.take(slot));
                     }
                 }

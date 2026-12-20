@@ -810,7 +810,8 @@ impl BinaryCircuitBuilder {
     }
 }
 
-/// One step of the evaluation schedule, visited in reverse by [`BinaryCircuit::walk_back`].
+/// One step of the evaluation schedule, as [`BinaryCircuit::walk_forward`] visits it.
+#[cfg(all(feature = "device-key", not(hinoki_device)))]
 pub(crate) enum Scheduled<'a> {
     /// A gate with its product index and factors, if it has a product.
     Gate {
@@ -887,50 +888,6 @@ impl BinaryCircuit {
         }
         for addition in additions {
             visit(Scheduled::Addition(addition));
-        }
-    }
-
-    /// Visit the evaluation schedule of `evaluate_recording_products` in
-    /// reverse. Every use of a slot or derived wire precedes its definition.
-    pub(crate) fn walk_back(&self, mut visit: impl FnMut(Scheduled<'_>)) {
-        let gates = self.gates.len();
-        let mut additions = self.additions.len();
-        while additions > 0 && self.additions[additions - 1].before_gate >= gates {
-            additions -= 1;
-            visit(Scheduled::Addition(&self.additions[additions]));
-        }
-        let mut steps = self.derivation_steps.len();
-        let mut product = self.products.len();
-        for index in (0..gates).rev() {
-            let factors =
-                (product > 0 && self.products[product - 1] as usize == index).then(|| {
-                    product -= 1;
-                    (product, &self.product_factors[product])
-                });
-            visit(Scheduled::Gate {
-                index,
-                gate: &self.gates[index],
-                factors,
-            });
-            if steps > 0 && self.derivation_steps[steps - 1].0 as usize == index {
-                let last = self.derivation_steps[steps - 1].1 as usize;
-                let first = if steps >= 2 {
-                    self.derivation_steps[steps - 2].1 as usize + 1
-                } else {
-                    0
-                };
-                steps -= 1;
-                for d in (first..=last).rev() {
-                    visit(Scheduled::Derived {
-                        index: d,
-                        affine: &self.derived[d],
-                    });
-                }
-            }
-            while additions > 0 && self.additions[additions - 1].before_gate == index {
-                additions -= 1;
-                visit(Scheduled::Addition(&self.additions[additions]));
-            }
         }
     }
 }
