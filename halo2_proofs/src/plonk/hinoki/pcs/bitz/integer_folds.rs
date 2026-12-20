@@ -52,6 +52,47 @@ pub(super) fn factored_image(
     powers.word_image(u64::try_from(weight[fold]).expect("fp64 row exponent"))
 }
 
+/// The [`factored_image`]s of the first rows, kept for the GKR's repeated
+/// passes over the rows. Later rows are recomputed on every read.
+pub(super) struct ImageCache(Vec<[F; 2]>);
+
+impl ImageCache {
+    /// Computes both folds' images for as many of the `rows` rows as
+    /// [`image_cache_rows`] allows.
+    pub(super) fn new(powers: &Powers, factors: (&[Fq2], &[Fq2]), rows: usize) -> Self {
+        Self(
+            (0..image_cache_rows(rows))
+                .map(|row| [0, 1].map(|fold| factored_image(powers, factors, fold, row)))
+                .collect(),
+        )
+    }
+
+    /// The image [`factored_image`] returns, from the cache if it holds the row.
+    pub(super) fn image(
+        &self,
+        powers: &Powers,
+        factors: (&[Fq2], &[Fq2]),
+        fold: usize,
+        row: usize,
+    ) -> F {
+        match self.0.get(row) {
+            Some(images) => images[fold],
+            None => factored_image(powers, factors, fold, row),
+        }
+    }
+}
+
+/// How many of `rows` rows [`ImageCache`] holds: none in this build, whose
+/// measure is the prover's least memory, and on a device as many as its
+/// heap has room for.
+fn image_cache_rows(rows: usize) -> usize {
+    #[cfg(hinoki_device)]
+    let bytes = crate::hinoki::image_cache_bytes();
+    #[cfg(not(hinoki_device))]
+    let bytes = 0;
+    rows.min(bytes / size_of::<[F; 2]>())
+}
+
 /// Split `point` into the low and high halves of its equality table, so
 /// that entry `i` is `low[i & (low.len() - 1)] * high[i >> split]`.
 pub(super) fn split_equality(point: &[F]) -> (Vec<F>, Vec<F>, usize) {

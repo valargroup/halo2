@@ -573,9 +573,8 @@ pub(super) fn reduce(
     let computed;
     let images = match row_factors {
         Some(factors) => {
-            computed = move |fold: usize, row: usize| {
-                integer_folds::factored_image(powers, factors, fold, row)
-            };
+            let cache = integer_folds::ImageCache::new(powers, factors, shape.rows());
+            computed = move |fold: usize, row: usize| cache.image(powers, factors, fold, row);
             gkr::Images::Computed(2, &computed)
         }
         None => {
