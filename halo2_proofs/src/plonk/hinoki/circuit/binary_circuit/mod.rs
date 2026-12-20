@@ -783,6 +783,66 @@ impl BinaryCircuitBuilder {
     }
 }
 
+/// One step of the evaluation schedule, visited in reverse by [`BinaryCircuit::walk_back`].
+pub(crate) enum Scheduled<'a> {
+    /// A gate with its product index and factors, if it has a product.
+    Gate {
+        index: usize,
+        gate: &'a Gate,
+        factors: Option<(usize, &'a [Affine; 2])>,
+    },
+    /// A derived wire's definition, scheduled before the first gate that may use it.
+    Derived { index: usize, affine: &'a Affine },
+    /// A word addition writing its output and carry slots.
+    Addition(&'a word_additions::Addition),
+}
+
+impl BinaryCircuit {
+    /// Visit the evaluation schedule of `evaluate_recording_products` in
+    /// reverse. Every use of a slot or derived wire precedes its definition.
+    pub(crate) fn walk_back(&self, mut visit: impl FnMut(Scheduled<'_>)) {
+        let gates = self.gates.len();
+        let mut additions = self.additions.len();
+        while additions > 0 && self.additions[additions - 1].before_gate >= gates {
+            additions -= 1;
+            visit(Scheduled::Addition(&self.additions[additions]));
+        }
+        let mut steps = self.derivation_steps.len();
+        let mut product = self.products.len();
+        for index in (0..gates).rev() {
+            let factors =
+                (product > 0 && self.products[product - 1] as usize == index).then(|| {
+                    product -= 1;
+                    (product, &self.product_factors[product])
+                });
+            visit(Scheduled::Gate {
+                index,
+                gate: &self.gates[index],
+                factors,
+            });
+            if steps > 0 && self.derivation_steps[steps - 1].0 as usize == index {
+                let last = self.derivation_steps[steps - 1].1 as usize;
+                let first = if steps >= 2 {
+                    self.derivation_steps[steps - 2].1 as usize + 1
+                } else {
+                    0
+                };
+                steps -= 1;
+                for d in (first..=last).rev() {
+                    visit(Scheduled::Derived {
+                        index: d,
+                        affine: &self.derived[d],
+                    });
+                }
+            }
+            while additions > 0 && self.additions[additions - 1].before_gate == index {
+                additions -= 1;
+                visit(Scheduled::Addition(&self.additions[additions]));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -55,16 +55,16 @@ pub struct OpeningProfile<'a> {
 
 /// Key for masked fp64 proofs with prime fingerprints.
 pub struct HinokiKey {
-    relation: Relation,
-    advice_selection: AdviceSelection,
-    domain: &'static [u8],
-    digest: [u8; 32],
-    shape: Shape,
-    beep: Policy,
-    binary_masks: BinaryMasks,
-    pallas: masked_pallas::Layout,
-    bits: fp64_bit_sumcheck::Layout,
-    opening: bitz::Layout,
+    pub(in crate::plonk::hinoki) relation: Relation,
+    pub(in crate::plonk::hinoki) advice_selection: AdviceSelection,
+    pub(in crate::plonk::hinoki) domain: &'static [u8],
+    pub(in crate::plonk::hinoki) digest: [u8; 32],
+    pub(in crate::plonk::hinoki) shape: Shape,
+    pub(in crate::plonk::hinoki) beep: Policy,
+    pub(in crate::plonk::hinoki) binary_masks: BinaryMasks,
+    pub(in crate::plonk::hinoki) pallas: masked_pallas::Layout,
+    pub(in crate::plonk::hinoki) bits: fp64_bit_sumcheck::Layout,
+    pub(in crate::plonk::hinoki) opening: bitz::Layout,
 }
 
 /// Masked fp64 proof, including the shared packed witness opening.
