@@ -12,6 +12,7 @@ pub(super) mod reductions;
 #[cfg(test)]
 mod tests;
 mod verifier;
+pub use verifier::HinokiVerifier;
 
 use std::fmt;
 

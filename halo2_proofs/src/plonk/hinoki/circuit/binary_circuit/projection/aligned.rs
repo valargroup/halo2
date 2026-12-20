@@ -33,6 +33,14 @@ impl Plan {
             .is_some_and(|a| a.positions[i].width > 1)
     }
 
+    pub(in crate::plonk::hinoki::circuit::binary_circuit) fn aligned_counts(
+        &self,
+    ) -> Option<(usize, usize)> {
+        self.alignment
+            .as_ref()
+            .map(|layout| (layout.gates, layout.products))
+    }
+
     pub(in crate::plonk::hinoki) fn is_aligned(&self) -> bool {
         self.alignment.is_some()
     }
