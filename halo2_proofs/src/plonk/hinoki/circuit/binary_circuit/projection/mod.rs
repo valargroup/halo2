@@ -7,6 +7,7 @@
 
 mod compile;
 mod execute;
+mod schedule;
 
 pub(in crate::plonk::hinoki) use execute::ProjectedSlots;
 
