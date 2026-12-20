@@ -6,9 +6,9 @@ use crate::plonk::hinoki::binary_field::{independent_products, F128 as F};
 /// The serial path stores blocks in reverse order. Parallel batches use
 /// disjoint regions and record each block's first coefficient.
 pub(in crate::plonk::hinoki) struct ProjectedSlots<'a> {
-    plan: &'a Plan,
-    buffer: Vec<F>,
-    offsets: Option<Vec<usize>>,
+    pub(super) plan: &'a Plan,
+    pub(super) buffer: Vec<F>,
+    pub(super) offsets: Option<Vec<usize>>,
 }
 
 impl ProjectedSlots<'_> {
@@ -243,7 +243,7 @@ fn propagate_fixed<const N: usize>(code: &mut &[u32], j: &mut usize, work: &mut 
 }
 
 impl Block {
-    fn imports_start(&self) -> usize {
+    pub(super) fn imports_start(&self) -> usize {
         1 + self.slots.len() + self.derived.len()
     }
 
@@ -253,7 +253,12 @@ impl Block {
 
     // Gate evaluation only adds public weights, so it can run before the
     // later blocks finish. Substitution must see all their contributions.
-    fn finish(&self, index: usize, work: &mut [F], pending: &mut [Vec<(usize, F)>]) -> F {
+    pub(super) fn finish(
+        &self,
+        index: usize,
+        work: &mut [F],
+        pending: &mut [Vec<(usize, F)>],
+    ) -> F {
         for (register, weight) in std::mem::take(&mut pending[index]) {
             work[register] += weight;
         }
@@ -265,7 +270,12 @@ impl Block {
         work[0]
     }
 
-    fn evaluate(&self, work: &mut [F], gate: &impl Fn(usize) -> F, product: &impl Fn(usize) -> F) {
+    pub(super) fn evaluate(
+        &self,
+        work: &mut [F],
+        gate: &impl Fn(usize) -> F,
+        product: &impl Fn(usize) -> F,
+    ) {
         let mut p = self.product;
         let mut i = self.gate;
         for page in &self.gates {
@@ -334,7 +344,7 @@ impl Block {
         }
     }
 
-    fn propagate(&self, work: &mut [F]) {
+    pub(super) fn propagate(&self, work: &mut [F]) {
         let mut j = self.imports_start();
         for page in &self.definitions {
             let mut code = &page[..];

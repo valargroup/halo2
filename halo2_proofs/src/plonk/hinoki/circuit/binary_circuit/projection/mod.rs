@@ -5,6 +5,7 @@
 //! targets an earlier block, so one reverse pass suffices. Keep the plan local
 //! to the circuit: no proof or key bytes are parsed as instructions.
 
+mod aligned;
 mod compile;
 mod execute;
 mod schedule;
@@ -27,6 +28,7 @@ pub(super) struct Boundary {
 #[derive(Debug)]
 pub(in crate::plonk::hinoki) struct Plan {
     blocks: Vec<Block>,
+    alignment: Option<aligned::Layout>,
     // Only circuit metadata is shared. Each proof owns all field elements.
     schedules: [OnceLock<Vec<Vec<usize>>>; MAX_BATCH],
     incoming: OnceLock<Vec<Incoming>>,

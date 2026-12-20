@@ -388,6 +388,7 @@ impl Plan {
         }
         Some(Self {
             blocks,
+            alignment: None,
             schedules: Default::default(),
             incoming: Default::default(),
         })

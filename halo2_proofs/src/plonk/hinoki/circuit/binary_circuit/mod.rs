@@ -430,6 +430,9 @@ impl BinaryCircuit {
 
     pub(crate) fn absorb(&self, hash: &mut blake3::Hasher) {
         let hash = &mut crate::plonk::hinoki::transcript::BufferedHasher::new(hash);
+        if let Some(plan) = self.projection.as_ref() {
+            plan.absorb_alignment(hash);
+        }
         let has_derived = !self.derived.is_empty();
         let affine = |out: &mut Vec<u8>, value: &Affine| {
             out.push(u8::from(value.constant()));
@@ -579,6 +582,7 @@ pub struct BinaryCircuitBuilder {
     owner: Arc<()>,
     shared_forms: HashMap<u64, Span, FormBuild>,
     projection_blocks: Vec<projection::Boundary>,
+    align: bool,
     fold_constants: bool,
     word_addition_budgets: [usize; 2],
     word_operands: HashMap<AffineBuilder, u32, FormBuild>,
@@ -588,6 +592,16 @@ impl BinaryCircuitBuilder {
     /// Construct an empty builder.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Group identical projection blocks in the gate and product sumchecks.
+    ///
+    /// This changes the key digest and requires fresh proofs. Witness
+    /// computation and public bindings keep their original order. Call
+    /// [`Self::projection_boundary`] around each repeatable block.
+    pub fn with_aligned_projection(mut self) -> Self {
+        self.align = true;
+        self
     }
 
     /// Enable constant folding in participating hash gadgets.
@@ -837,7 +851,7 @@ impl BinaryCircuitBuilder {
     /// caches the routing and one schedule per batch width used, up to eight.
     /// Concurrent verifications share this metadata and keep weights private.
     /// Building the circuit stores an additional projection plan in memory.
-    /// This does not affect the circuit digest, witness layout or proof bytes.
+    /// This affects the digest and proof only with [`Self::with_aligned_projection`].
     /// Without any calls the verifier retains its ordinary forward evaluation.
     pub fn projection_boundary(&mut self) {
         self.projection_blocks
@@ -851,7 +865,12 @@ impl BinaryCircuitBuilder {
         circuit.projected_constants = circuit.project_constants();
         if !self.projection_blocks.is_empty() {
             circuit.projection =
-                projection::Plan::compile(&circuit, self.projection_blocks).map(Arc::new);
+                projection::Plan::compile(&circuit, self.projection_blocks).map(|mut plan| {
+                    if self.align {
+                        plan.align(circuit.gates.len(), circuit.products.len());
+                    }
+                    Arc::new(plan)
+                });
         }
         circuit.gates.shrink_to_fit();
         circuit.derived.shrink_to_fit();
