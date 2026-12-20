@@ -29,6 +29,10 @@ impl Wire {
 /// A relative wire offset with its kind in the high bit.
 #[derive(Clone, Copy, Debug)]
 #[repr(transparent)]
+#[cfg_attr(
+    any(feature = "device-key", hinoki_device),
+    derive(serde::Serialize, serde::Deserialize)
+)]
 struct PackedWireOffset(u32);
 
 impl PackedWireOffset {
@@ -87,6 +91,10 @@ impl AffineBuilder {
 
 /// An affine form over committed bits and earlier derived forms.
 #[derive(Clone, Debug)]
+#[cfg_attr(
+    any(feature = "device-key", hinoki_device),
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub(crate) struct Affine {
     span: Span,
     bases: [u32; 2],
@@ -141,6 +149,10 @@ impl BinaryWire {
 
 /// In characteristic two the output equals linear + left * right.
 #[derive(Clone, Debug)]
+#[cfg_attr(
+    any(feature = "device-key", hinoki_device),
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub(crate) struct Gate {
     pub(crate) output: u32,
     pub(crate) linear: Affine,
@@ -148,6 +160,10 @@ pub(crate) struct Gate {
 
 /// A contiguous, little-endian group of bits bound to a field cell.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "device-key", hinoki_device),
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub(crate) struct Binding {
     pub(crate) start: usize,
     pub(crate) bits: usize,
@@ -163,6 +179,10 @@ pub(crate) struct Binding {
 /// vector as inputs, and are evaluated in construction order. Empty circuits and
 /// circuits containing only affine gates are supported.
 #[derive(Clone, Debug, Default)]
+#[cfg_attr(
+    any(feature = "device-key", hinoki_device),
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct BinaryCircuit {
     pub(crate) gates: Vec<Gate>,
     pub(crate) products: Vec<u32>,
@@ -172,6 +192,8 @@ pub struct BinaryCircuit {
     // Gate index and inclusive last derived-wire index at each prefix change.
     derivation_steps: Vec<(u32, u32)>,
     wire_offsets: Vec<PackedWireOffset>,
+    // Emptied by `compact`, so a device key never carries it.
+    #[cfg_attr(any(feature = "device-key", hinoki_device), serde(skip))]
     wide_wire_offsets: HashMap<usize, Wire>,
     wide_spans: Vec<Range<usize>>,
     pub(crate) bits: usize,
@@ -817,6 +839,7 @@ impl BinaryCircuit {
 
     /// Replace the evaluation schedule by its compressed form. Proving reads
     /// it through the compressed form; verifying needs the uncompacted circuit.
+    #[cfg(not(hinoki_device))]
     pub(crate) fn compact(&mut self) {
         let compact = crate::plonk::hinoki::lowmem::CompactBinary::new(self);
         self.gates = Vec::new();

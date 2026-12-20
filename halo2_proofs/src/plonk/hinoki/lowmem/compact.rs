@@ -79,6 +79,10 @@ impl Steps {
 }
 
 #[derive(Clone)]
+#[cfg_attr(
+    any(feature = "device-key", hinoki_device),
+    derive(serde::Serialize, serde::Deserialize)
+)]
 struct Chunk {
     frame: Vec<u8>,
     raw: u32,
@@ -90,6 +94,10 @@ struct Chunk {
 
 /// The binary circuit of a device key. See the module documentation.
 #[derive(Clone)]
+#[cfg_attr(
+    any(feature = "device-key", hinoki_device),
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub(in crate::plonk::hinoki) struct CompactBinary {
     chunks: Vec<Chunk>,
     pub(in crate::plonk::hinoki) bits: usize,
@@ -237,6 +245,7 @@ impl Predictor {
     }
 }
 
+#[cfg(not(hinoki_device))]
 #[derive(Default)]
 struct Encoder {
     chunks: Vec<Chunk>,
@@ -251,6 +260,7 @@ struct Encoder {
     start: (u32, u32, u32, u32),
 }
 
+#[cfg(not(hinoki_device))]
 impl Encoder {
     fn flush(&mut self) {
         let mut frame = zstd::bulk::compress(&self.out, 19).expect("zstd compression");
@@ -376,6 +386,7 @@ impl Encoder {
 
 impl CompactBinary {
     /// Compress the schedule of `circuit`.
+    #[cfg(not(hinoki_device))]
     pub(in crate::plonk::hinoki) fn new(circuit: &BinaryCircuit) -> Self {
         let mut encoder = Encoder::default();
         let mut product_gates = Vec::new();

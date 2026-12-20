@@ -66,6 +66,9 @@ maybe-rayon.workspace = true
 # Low-memory device key: zstd frames, encoded on the host and decoded in pure Rust.
 ruzstd = { version = "0.8", default-features = false }
 zstd = "0.13"
+# Device-key serialization, for proving on a device without the circuit.
+serde = { version = "1", default-features = false, features = ["alloc", "derive", "rc"], optional = true }
+postcard = { version = "1.1", default-features = false, features = ["alloc"], optional = true }
 
 # Developer tooling dependencies
 plotters = { workspace = true, optional = true }
@@ -112,6 +115,8 @@ unstable-verifier-fingerprint = []
 unstable-circuit-fixtures = []
 # Experimental sumcheck backend over Pallas with BitZ + BEEP openings.
 unstable-hinoki = ["dep:blake3", "dep:rand"]
+# Serialize a low-memory Hinoki key for a device prover.
+device-key = ["unstable-hinoki", "dep:serde", "dep:postcard", "pasta_curves/serde"]
 # Add flags for in-development features above this line.
 
 [lib]
@@ -120,3 +125,7 @@ bench = false
 [[example]]
 name = "circuit-layout"
 required-features = ["test-dev-graph"]
+
+[lints.rust]
+# Set when the Hinoki prover is compiled without std for a device.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(hinoki_device)"] }

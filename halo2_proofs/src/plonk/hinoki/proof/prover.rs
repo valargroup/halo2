@@ -2,14 +2,14 @@
 
 use pasta_curves::pallas::Base as Fp;
 
+use crate::plonk::hinoki::{
+    circuit::relation::Packed,
+    pcs::{bitz::COLUMNS, CommittedWitness},
+};
+#[cfg(not(hinoki_device))]
 use crate::plonk::{
-    assigned::evaluate_columns_vartime,
-    hinoki::{
-        circuit::relation::Packed,
-        pcs::{bitz::COLUMNS, CommittedWitness},
-    },
-    prover::witness::synthesize_selected_advice,
-    Circuit, ConstraintSystem,
+    assigned::evaluate_columns_vartime, prover::witness::synthesize_selected_advice, Circuit,
+    ConstraintSystem,
 };
 
 use super::{
@@ -20,6 +20,7 @@ use super::{
 
 impl HinokiKey {
     /// Synthesize and prove using the masked fp64 path.
+    #[cfg(not(hinoki_device))]
     pub fn prove_circuit_with_binary<C: Circuit<Fp>>(
         &self,
         circuit: &C,
@@ -29,15 +30,23 @@ impl HinokiKey {
         stage("fp64 synthesis start");
         let advice = self.circuit_advice(circuit, instance)?;
         stage("fp64 synthesis");
-        let (mut witness, values, operands) =
-            self.relation
-                .witness_from_advice(instance, inputs, |cell| {
-                    advice[self
-                        .advice_selection
-                        .rank(cell)
-                        .expect("compiled advice read")]
-                })?;
-        drop(advice);
+        let selection = &self.advice_selection;
+        self.prove_with_advice(instance, inputs, move |cell| {
+            advice[selection.rank(cell).expect("compiled advice read")]
+        })
+    }
+
+    /// Prove from the circuit's synthesized advice: `advice` returns the
+    /// value of an advice cell. It is dropped once the witness is built.
+    pub(in crate::plonk::hinoki) fn prove_with_advice(
+        &self,
+        instance: &[&[Fp]],
+        inputs: &[bool],
+        advice: impl Fn(usize) -> Fp,
+    ) -> Result<HinokiProof, String> {
+        let (mut witness, values, operands) = self
+            .relation
+            .witness_from_advice(instance, inputs, advice)?;
         stage("fp64 witness");
         witness.words.resize((1 << self.shape.log_bits()) / 64, 0);
         let padding = self
@@ -114,7 +123,8 @@ impl HinokiKey {
         })
     }
 
-    fn circuit_advice<C: Circuit<Fp>>(
+    #[cfg(not(hinoki_device))]
+    pub(in crate::plonk::hinoki) fn circuit_advice<C: Circuit<Fp>>(
         &self,
         circuit: &C,
         instance: &[&[Fp]],
@@ -143,6 +153,7 @@ impl HinokiKey {
 }
 
 fn stage(name: &str) {
+    #[cfg(not(hinoki_device))]
     if std::env::var_os("HALO2_FULL_BITZ_TRACE").is_some() {
         let ns = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
