@@ -62,6 +62,7 @@ impl<F> AdviceStorage<F> for Vec<Vec<Assigned<F>>> {
 
 /// Maps the cells read by a compiled relation into a compact advice vector.
 #[cfg(feature = "unstable-hinoki")]
+#[cfg_attr(feature = "device-key", derive(Default))]
 pub(in crate::plonk) struct AdviceSelection {
     rows: usize,
     columns: usize,
