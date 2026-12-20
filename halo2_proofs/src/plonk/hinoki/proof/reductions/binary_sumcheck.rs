@@ -6,7 +6,7 @@ use crate::multicore::TheBestReduce;
 use crate::plonk::hinoki::{
     binary_field::{equality_table as eq_table, interpolate, ProductSum, F128 as Gf},
     circuit::{
-        binary_circuit::{Affine, Wire},
+        binary_circuit::{projection::ProjectedSlots, Affine, Wire},
         relation::{BoundBits, SeparatedBinary},
     },
     pcs::{CircuitMasks, Exchange, MaskState, MaskedCircuit, Shape, SumClaimGf},
@@ -280,7 +280,10 @@ impl ProductTables {
 /// the circuit at the terminal point or holds a rescaled projection.
 enum BinaryProjection<'a> {
     Forward(BinaryEvaluation<'a>),
-    Prepared { slots: Vec<Gf>, inverse: Gf },
+    Prepared {
+        slots: ProjectedSlots<'a>,
+        inverse: Gf,
+    },
 }
 
 pub(in crate::plonk::hinoki) struct BinaryWeights<'a> {
@@ -305,25 +308,40 @@ impl SlotLayout<'_> {
         }
     }
 
-    fn for_each_run(&self, mut weights: &[Gf], mut visit: impl FnMut(usize, &[Gf])) {
-        self.for_each_address(weights.len(), |bit, len| {
-            let (run, rest) = weights.split_at(len);
-            visit(bit, run);
-            weights = rest;
+    // Packed address runs can split a block or span several. Visit each
+    // intersection in logical order without flattening either sequence.
+    fn for_each_run<'a>(
+        &self,
+        len: usize,
+        mut blocks: impl Iterator<Item = &'a [Gf]>,
+        mut visit: impl FnMut(usize, &[Gf]),
+    ) {
+        let mut weights: &[Gf] = &[];
+        self.for_each_address(len, |mut bit, mut len| {
+            while len != 0 {
+                if weights.is_empty() {
+                    weights = blocks.next().expect("one coefficient per binary slot");
+                }
+                let n = len.min(weights.len());
+                visit(bit, &weights[..n]);
+                weights = &weights[n..];
+                bit += n;
+                len -= n;
+            }
         });
-        debug_assert!(weights.is_empty());
+        debug_assert!(weights.is_empty() && blocks.all(|block| block.is_empty()));
     }
 
     fn evaluate_slots(
         &self,
-        slots: &[Gf],
+        slots: &ProjectedSlots<'_>,
         rows: &[Gf],
         columns: &[Gf],
         sums: &mut [ProductSum],
     ) -> Gf {
         let row_mask = rows.len() - 1;
         let row_log = rows.len().ilog2();
-        self.for_each_run(slots, |mut bit, mut coefficients| {
+        self.for_each_run(slots.len(), slots.ordered(), |mut bit, mut coefficients| {
             while !coefficients.is_empty() {
                 let row = bit & row_mask;
                 let len = coefficients.len().min(rows.len() - row);
@@ -717,9 +735,11 @@ fn project<'a>(
         row_log: shape.log_rows(),
         first_bit: columns.start * rows,
     };
-    layout.for_each_run(&binary_coefficients, |bit, run| {
-        coefficients.copy_run(bit, run)
-    });
+    layout.for_each_run(
+        binary_coefficients.len(),
+        std::iter::once(binary_coefficients.as_slice()),
+        |bit, run| coefficients.copy_run(bit, run),
+    );
     drop(binary_coefficients);
     if let Some(bindings) = layout.bindings {
         target += bindings.apply(|bit, weight| coefficients.add_bit(bit, weight));
@@ -853,7 +873,7 @@ mod tests {
                 BinaryProjection::Forward(_) => assert_eq!(eta, Gf::ZERO, "seed {seed}"),
                 BinaryProjection::Prepared { slots, inverse } => {
                     assert_ne!(eta, Gf::ZERO, "seed {seed}");
-                    let actual: Vec<_> = slots.iter().map(|&v| v * *inverse).collect();
+                    let actual: Vec<_> = slots.ordered().flatten().map(|&v| v * *inverse).collect();
                     assert_eq!(actual, expected, "seed {seed}");
                 }
             }
@@ -967,9 +987,13 @@ mod tests {
                 .unwrap()
                 .install(|| {
                     assert_eq!(crate::multicore::current_num_threads(), workers);
-                    plan.project(
+                    let (slots, constant) = plan.project(
                         |i| Gf::from_bits(17 * i as u128 + 1),
                         |i| Gf::from_bits(u128::MAX - 29 * i as u128),
+                    );
+                    (
+                        slots.ordered().flatten().copied().collect::<Vec<_>>(),
+                        constant,
                     )
                 })
         };
@@ -1029,6 +1053,20 @@ mod tests {
             let bit = start + i;
             expected += coefficient * rows[bit % rows.len()] * columns[bit / rows.len()];
         }
+        // Give the prepared output uneven blocks spanning the column boundaries.
+        let mut builder = BinaryCircuitBuilder::new();
+        for i in 0..slots.len() {
+            if i == 7 || i == 173 {
+                builder.projection_boundary();
+            }
+            builder
+                .assign(crate::plonk::hinoki::BinaryWire::constant(false), None)
+                .unwrap();
+        }
+        let circuit = builder.build();
+        let plan = circuit.projection.as_ref().unwrap();
+        let (slots, constant) = plan.project(|i| slots[i], |_| unreachable!());
+        assert_eq!(constant, Gf::ZERO);
         let mut weights = BinaryWeights {
             projection: BinaryProjection::Prepared {
                 slots,

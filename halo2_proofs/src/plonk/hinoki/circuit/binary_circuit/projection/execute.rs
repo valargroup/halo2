@@ -3,29 +3,62 @@
 use super::{Block, Plan, PRODUCT};
 use crate::plonk::hinoki::binary_field::{independent_products, F128 as F};
 
+/// Completed blocks are stored in reverse order, with one leading scratch
+/// register. Only expose slices in circuit order to the terminal evaluator.
+pub(in crate::plonk::hinoki) struct ProjectedSlots<'a> {
+    plan: &'a Plan,
+    buffer: Vec<F>,
+}
+
+impl ProjectedSlots<'_> {
+    pub(in crate::plonk::hinoki) fn len(&self) -> usize {
+        self.buffer.len() - 1
+    }
+
+    pub(in crate::plonk::hinoki) fn ordered(&self) -> impl Iterator<Item = &[F]> {
+        self.plan
+            .0
+            .iter()
+            .filter(|block| !block.slots.is_empty())
+            .map(|block| &self.buffer[block.output_range(self.buffer.len())])
+    }
+}
+
 impl Plan {
     pub(in crate::plonk::hinoki) fn project(
         &self,
         gate: impl Fn(usize) -> F + Sync,
         product: impl Fn(usize) -> F + Sync,
-    ) -> (Vec<F>, F) {
+    ) -> (ProjectedSlots<'_>, F) {
         let workers = crate::multicore::current_num_threads();
         if workers > 1 && self.0.len() > 1 {
             return self.parallel(&gate, &product, workers);
         }
         let bits = self.0.last().map_or(0, |b| b.slots.end);
-        let mut slots = vec![F::ZERO; bits];
+        // Keep finished slots in the prefix and reuse the tail for temporary
+        // registers. The local constant overlaps the last completed slot.
+        let capacity = self
+            .0
+            .iter()
+            .map(|block| bits - block.slots.end + block.work_len())
+            .max()
+            .unwrap_or(1);
+        let mut buffer = Vec::with_capacity(capacity);
+        buffer.push(F::ZERO);
         let mut pending = vec![Vec::new(); self.0.len()];
-        let mut work = Vec::new();
         let mut constant = F::ZERO;
         for (i, block) in self.0.iter().enumerate().rev() {
-            work.clear();
-            work.resize(block.work_len(), F::ZERO);
-            block.evaluate(&mut work, &gate, &product);
-            constant += block.finish(i, &mut work, &mut pending);
-            slots[block.slots.clone()].copy_from_slice(&work[1..1 + block.slots.len()]);
+            let start = bits - block.slots.end;
+            buffer.truncate(start + 1);
+            buffer.resize(start + block.work_len(), F::ZERO);
+            let work = &mut buffer[start..];
+            let previous = std::mem::replace(&mut work[0], F::ZERO);
+            block.evaluate(work, &gate, &product);
+            constant += block.finish(i, work, &mut pending);
+            work[0] = previous;
         }
-        (slots, constant)
+        buffer.truncate(bits + 1);
+        (ProjectedSlots { plan: self, buffer }, constant)
     }
 
     // Each gate depends only on public weights. Only the reverse substitution
@@ -35,9 +68,9 @@ impl Plan {
         gate: &(impl Fn(usize) -> F + Sync),
         product: &(impl Fn(usize) -> F + Sync),
         workers: usize,
-    ) -> (Vec<F>, F) {
+    ) -> (ProjectedSlots<'_>, F) {
         use maybe_rayon::prelude::*;
-        let mut slots = vec![F::ZERO; self.0.last().unwrap().slots.end];
+        let mut buffer = vec![F::ZERO; self.0.last().unwrap().slots.end + 1];
         let mut pending = vec![Vec::new(); self.0.len()];
         let width = workers.min(8).min(self.0.len());
         let mut buffers = vec![Vec::new(); width];
@@ -60,7 +93,8 @@ impl Plan {
             for (i, block) in blocks.iter().enumerate().rev() {
                 let work = &mut buffers[i];
                 constant += block.finish(stop + i, work, &mut pending);
-                slots[block.slots.clone()].copy_from_slice(&work[1..1 + block.slots.len()]);
+                let output = block.output_range(buffer.len());
+                buffer[output].copy_from_slice(&work[1..1 + block.slots.len()]);
             }
         };
         // All workers may prepare the next batch, but only the consumer
@@ -77,7 +111,7 @@ impl Plan {
             ready = blocks;
         }
         finish(ready, &mut buffers);
-        (slots, constant)
+        (ProjectedSlots { plan: self, buffer }, constant)
     }
 }
 
@@ -123,6 +157,10 @@ fn propagate_fixed<const N: usize>(code: &mut &[u32], j: &mut usize, work: &mut 
 }
 
 impl Block {
+    fn output_range(&self, buffer_len: usize) -> std::ops::Range<usize> {
+        buffer_len - self.slots.end..buffer_len - self.slots.start
+    }
+
     fn imports_start(&self) -> usize {
         1 + self.slots.len() + self.derived.len()
     }
@@ -208,6 +246,28 @@ impl Block {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::plonk::hinoki::BinaryCircuit;
+    #[test]
+    fn parallel_projection_reads_uneven_blocks_in_slot_order() {
+        let mut builder = BinaryCircuit::builder();
+        let x = builder.input().unwrap();
+        builder.projection_boundary();
+        builder.assign(x.clone(), None).unwrap();
+        builder.assign(x.clone(), None).unwrap();
+        builder.projection_boundary();
+        builder.assign(x, None).unwrap();
+        let circuit = builder.build();
+        let plan = circuit.projection.as_ref().unwrap();
+
+        // Force a short final batch even in a build with only one worker.
+        let (slots, constant) = plan.parallel(&|i| F::from_bits(1 << i), &|_| unreachable!(), 2);
+        assert_eq!(constant, F::ZERO);
+        assert_eq!(slots.len(), circuit.bits);
+        let weights: Vec<_> = slots.ordered().flatten().map(|w| w.bits()).collect();
+        // Each output contributes its gate weight back to x.
+        assert_eq!(weights, [7, 1, 2, 4]);
+    }
 
     #[test]
     fn grouped_xors_read_updated_weights_across_runs_and_tails() {

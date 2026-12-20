@@ -7,7 +7,7 @@ use pasta_curves::Fp;
 
 use super::layout::CellAddress;
 
-mod projection;
+pub(in crate::plonk::hinoki) mod projection;
 mod span;
 pub(super) mod word_additions;
 use span::Span;

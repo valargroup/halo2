@@ -8,6 +8,8 @@
 mod compile;
 mod execute;
 
+pub(in crate::plonk::hinoki) use execute::ProjectedSlots;
+
 use std::{ops::Range, sync::Arc};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

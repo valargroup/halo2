@@ -160,10 +160,10 @@ fn mix(x: u8, y: u8) -> u8 {
 /// Eight product gates with a derived operand, a committed operand and an
 /// affine part that has a constant. Rows 0 to 3 hold `x`, `y`, `z` and `w`.
 fn word_circuit() -> BinaryCircuit {
-    word_builder().build()
+    word_builder(false).build()
 }
 
-fn word_builder() -> BinaryCircuitBuilder {
+fn word_builder(prepare: bool) -> BinaryCircuitBuilder {
     let mut builder = BinaryCircuitBuilder::new();
     let mut inputs = |count: usize| -> Vec<BinaryWire> {
         (0..count).map(|_| builder.input().unwrap()).collect()
@@ -173,8 +173,16 @@ fn word_builder() -> BinaryCircuitBuilder {
     let w = inputs(Fp::NUM_BITS as usize);
     let z: Vec<_> = (0..BYTE)
         .map(|i| {
+            // Split the packed binding run inside a word, including a
+            // block whose only work is to define a derived operand.
+            if prepare && i == 3 {
+                builder.projection_boundary();
+            }
             let parity = builder.xor(&x[i], &y[(i + 3) % BYTE]).unwrap();
             let left = builder.derive(parity).unwrap();
+            if prepare && i == 3 {
+                builder.projection_boundary();
+            }
             let linear = builder
                 .xor(&x[(i + 1) % BYTE], &BinaryWire::constant(true))
                 .unwrap();
@@ -345,9 +353,7 @@ fn prepared_verifier_accepts_original_proofs_and_rejects_changed_inputs() {
         .unwrap()
     };
     let prover = key(word_circuit());
-    let mut builder = word_builder();
-    builder.projection_boundary();
-    let verifier = key(builder.build());
+    let verifier = key(word_builder(true).build());
     check_words(
         |cells, public, inputs| {
             prover
