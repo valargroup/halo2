@@ -206,6 +206,13 @@ fn scatter(code: &mut &[u32], work: &mut [F], weight: F) -> bool {
 #[inline(always)]
 fn add_compact(work: &mut [F], short: &[u32], g: F, l: F, r: F) {
     work[(short[0] & !PRODUCT) as usize] += g;
+    if short[1] & PRODUCT != 0 {
+        // a + (sum + carry)(a + carry)
+        work[(short[1] & !PRODUCT) as usize] += g + r;
+        work[short[2] as usize] += l;
+        work[short[3] as usize] += l + r;
+        return;
+    }
     work[short[1] as usize] += g + l + r;
     work[short[2] as usize] += l;
     work[short[3] as usize] += r;
@@ -433,6 +440,43 @@ mod tests {
             let weights: Vec<_> = slots.ordered().flatten().map(|w| w.bits()).collect();
             assert_eq!(weights, expected);
         }
+    }
+
+    #[test]
+    fn shared_sum_and_shortened_definition_preserve_every_coefficient() {
+        use crate::plonk::hinoki::BinaryWire;
+        let mut builder = BinaryCircuit::builder();
+        let xs: Vec<_> = (0..12).map(|_| builder.input().unwrap()).collect();
+        let shared = xs[1..8]
+            .iter()
+            .fold(BinaryWire::constant(false), |a, b| a.xor(b).unwrap());
+        let old = BinaryWire::constant(true)
+            .xor(&xs[0])
+            .unwrap()
+            .xor(&shared)
+            .unwrap()
+            .xor(&xs[8])
+            .unwrap();
+        builder.derive(old).unwrap();
+        let left = xs[9].clone().xor(&shared).unwrap().xor(&xs[10]).unwrap();
+        let right = xs[9].clone().xor(&xs[11]).unwrap();
+        builder
+            .assign(xs[9].clone(), Some([left.clone(), right]))
+            .unwrap();
+        let sum = builder.derive(left.xor(&xs[11]).unwrap()).unwrap();
+        builder.assign(sum, None).unwrap();
+        builder.projection_boundary();
+        let circuit = builder.build();
+        let plan = circuit.projection.as_ref().unwrap();
+        let b = &plan.blocks[0];
+        assert_ne!(b.gates[0][1] & PRODUCT, 0);
+        assert!(b.definitions[0][0] < 10);
+        let (slots, constant) = plan.project(|i| F::from_bits([2, 8][i]), |_| F::from_bits(4));
+        assert_eq!(constant, F::ZERO);
+        let actual: Vec<_> = slots.ordered().flatten().map(|x| x.bits()).collect();
+        // The right weight is 2 * 4. Its contribution to the carry
+        // cancels the second gate's weight.
+        assert_eq!(actual, [0, 12, 12, 12, 12, 12, 12, 12, 0, 6, 12, 0, 2, 8]);
     }
 
     #[test]

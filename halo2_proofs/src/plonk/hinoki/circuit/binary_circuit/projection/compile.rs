@@ -38,7 +38,7 @@ fn compact(gate: &[u32]) -> Option<[u32; 4]> {
     let &[out, header, a, 2, x, y, 2, u, v] = gate else {
         return None;
     };
-    if header != PRODUCT | 1 {
+    if header != PRODUCT | 1 || a & PRODUCT != 0 {
         return None;
     }
     let other = |x, y| {
@@ -51,6 +51,69 @@ fn compact(gate: &[u32]) -> Option<[u32; 4]> {
         }
     };
     Some([out | PRODUCT, a, other(x, y)?, other(u, v)?])
+}
+
+// A carry gate often shares a long XOR with a sum in the same block.
+// For y = a + left * (a+c) and s = left+c, use left = s+c. A high
+// bit on the second register distinguishes this from the usual compact
+// encoding. The check uses the complete form, including register zero.
+fn shared_sum(
+    gate: &[u32],
+    sums: &HashMap<&[u32], u32>,
+    lookup: &mut Vec<u32>,
+) -> Option<[u32; 4]> {
+    let &[out, header, a, len, ref rest @ ..] = gate else {
+        return None;
+    };
+    if header != PRODUCT | 1 || a & PRODUCT != 0 {
+        return None;
+    }
+    let (left, right) = rest.split_at(len as usize);
+    let &[2, first, carry] = right else {
+        return None;
+    };
+    if first != a {
+        return None;
+    }
+    lookup.clear();
+    lookup.extend_from_slice(left);
+    lookup.push(carry);
+    let sum = *sums.get(lookup.as_slice())?;
+    Some([out | PRODUCT, a | PRODUCT, sum, carry])
+}
+
+// Reuse a previous definition whose interior matches the current XOR.
+// If old = a + shared + b, the same shared terms can be read as old+a+b.
+// Retain both endpoints and any constant, even when terms cancel.
+fn shorten(
+    code: &mut Vec<u32>,
+    form: &[u32],
+    register: u32,
+    shared: &HashMap<&[u32], (u32, &[u32])>,
+) {
+    if form.len() >= 7 {
+        let start = 1 + usize::from(form[0] == 0);
+        for tail in [2, 1, 3, 4] {
+            let end = form.len() - tail;
+            let Some(&(old, previous)) = shared.get(&form[start..end]) else {
+                continue;
+            };
+            let head = 1 + usize::from(previous[0] == 0);
+            let len = start + head + 2 + tail;
+            if old >= register || len >= form.len() {
+                continue;
+            }
+            code.push(len as u32);
+            code.extend_from_slice(&form[..start]);
+            code.push(old);
+            code.extend_from_slice(&previous[..head]);
+            code.push(previous[previous.len() - 1]);
+            code.extend_from_slice(&form[end..]);
+            return;
+        }
+    }
+    code.push(form.len() as u32);
+    code.extend_from_slice(form);
 }
 
 impl Plan {
@@ -115,6 +178,29 @@ impl Plan {
                 Some(())
             };
 
+            // Assign local register numbers once. The two lookup tables borrow
+            // the original definitions only while compiling this block.
+            let mut raw = Vec::new();
+            let mut ranges = Vec::with_capacity(derived.len());
+            for f in &c.derived[derived.clone()] {
+                let start = raw.len();
+                form(&mut raw, f, 0)?;
+                ranges.push(start + 1..raw.len());
+            }
+            let mut sums = HashMap::new();
+            let mut shared = HashMap::new();
+            for (i, range) in ranges.iter().enumerate() {
+                let terms = &raw[range.clone()];
+                let register = u32::try_from(base + i).ok()?;
+                sums.insert(terms, register);
+                if terms.len() >= 5 {
+                    let start = 1 + usize::from(terms[0] == 0);
+                    shared
+                        .entry(&terms[start..terms.len() - 1])
+                        .or_insert((register, terms));
+                }
+            }
+            let mut lookup = Vec::new();
             let mut code = Vec::new();
             let mut gates = Vec::new();
             let range = from.gates..to.gates;
@@ -129,7 +215,9 @@ impl Plan {
                 if let Some([a, b]) = factors {
                     form(&mut code, a, 0)?;
                     form(&mut code, b, 0)?;
-                    if let Some(short) = compact(&code[start..]) {
+                    if let Some(short) = compact(&code[start..])
+                        .or_else(|| shared_sum(&code[start..], &sums, &mut lookup))
+                    {
                         code.truncate(start);
                         code.extend(short);
                     }
@@ -139,8 +227,9 @@ impl Plan {
                 }
             }
             let mut definitions = Vec::new();
-            for (i, f) in c.derived[derived.clone()].iter().rev().enumerate() {
-                form(&mut code, f, 0)?;
+            for (i, range) in ranges.into_iter().rev().enumerate() {
+                let register = (base + derived.len() - 1 - i) as u32;
+                shorten(&mut code, &raw[range], register, &shared);
                 if (i + 1) % PAGE == 0 || i + 1 == derived.len() {
                     definitions.push(intern(&mut pool, &mut code));
                 }
