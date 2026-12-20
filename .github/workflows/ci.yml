@@ -104,8 +104,10 @@ jobs:
         threads: [multicore, single]
         include:
           # `halo2_gadgets` depends on `halo2_proofs` without default features.
+          # The multicore jobs also run the `device-key` tests.
           - threads: multicore
             gadget_features: ",halo2_proofs/multicore"
+            proofs_features: ",device-key"
           - threads: single
             name_suffix: " without multicore"
             extra_flags: --no-default-features
@@ -127,7 +129,7 @@ jobs:
           --release
           --package halo2_proofs
           ${{ matrix.extra_flags }}
-          --features unstable-hinoki
+          --features unstable-hinoki${{ matrix.proofs_features }}
           --lib
           plonk::hinoki
       - name: Run gadget tests
