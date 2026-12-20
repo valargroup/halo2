@@ -256,14 +256,13 @@ impl Layout {
                 next += 1;
             }
             for (term, &w) in relation.products[group.terms.clone()].iter().zip(&eq) {
-                let last = w
-                    * batch.equations[term.equation]
-                    * relation.coefficient(term.factors.coefficient);
+                let last = relation.scaled_coefficient(
+                    term.factors.coefficient,
+                    w * batch.equations[term.equation],
+                );
                 for (i, (form, &weight)) in term.factors.forms().zip(&weights).enumerate() {
                     let coefficient = weight * if i + 1 == group.degree { last } else { w };
-                    for (slot, factor) in relation.terms(form) {
-                        batch.words[slot as usize] += coefficient * factor;
-                    }
+                    relation.add_scaled_terms(&mut batch.words, form, coefficient);
                 }
             }
             if group.bit_groups != 0 {
