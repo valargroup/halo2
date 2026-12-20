@@ -831,8 +831,9 @@ impl BinaryCircuitBuilder {
     ///
     /// Call between repeated subcircuits, such as hash compressions. Smaller
     /// blocks bound temporary storage but can require more cross-block reads.
-    /// With multiple workers the verifier can hold two batches of up to eight
-    /// blocks in scratch memory while processing their dependencies in order.
+    /// With multiple workers the verifier overlaps two batches of up to five
+    /// blocks. Each block leaves its coefficients in place while later work
+    /// reuses its temporary registers.
     /// Building the circuit stores an additional projection plan in memory.
     /// This does not affect the circuit digest, witness layout or proof bytes.
     /// Without any calls the verifier retains its ordinary forward evaluation.
