@@ -30,6 +30,25 @@ pub(in crate::plonk::hinoki) fn active() -> bool {
     LOWMEM.with(|flag| flag.get())
 }
 
+/// Keeps this thread proving in low memory until dropped, then restores the
+/// previous mode, so a panic can't leave the flag set for later proofs or
+/// verifications on the thread.
+struct LowMemory(bool);
+
+impl LowMemory {
+    /// Switches this thread to low-memory proving.
+    fn enter() -> Self {
+        Self(LOWMEM.with(|flag| flag.replace(true)))
+    }
+}
+
+impl Drop for LowMemory {
+    /// Restores the mode from before [`LowMemory::enter`].
+    fn drop(&mut self) {
+        LOWMEM.with(|flag| flag.set(self.0));
+    }
+}
+
 /// Lines in [`LiveMap`]'s cache.
 const CACHE_LINES: usize = 256;
 
@@ -221,12 +240,9 @@ impl DeviceKey {
         instance: &[&[Fp]],
         inputs: &[bool],
     ) -> Result<HinokiProof, String> {
-        LOWMEM.with(|flag| flag.set(true));
-        let proof = self
-            .key
-            .prove_circuit_with_binary(circuit, instance, inputs);
-        LOWMEM.with(|flag| flag.set(false));
-        proof
+        let _mode = LowMemory::enter();
+        self.key
+            .prove_circuit_with_binary(circuit, instance, inputs)
     }
 
     /// The advice values the prover reads for this circuit, in the order it
@@ -257,21 +273,23 @@ impl DeviceKey {
 
     /// Prove from a [`DeviceKey::witness_tape`]. The proof is the one
     /// [`DeviceKey::prove_circuit_with_binary`] makes with the same randomness.
+    /// A tape with more or fewer values than the key reads is an error.
     pub fn prove_with_tape(
         &self,
         instance: &[&[Fp]],
         inputs: &[bool],
         tape: Vec<Fp>,
     ) -> Result<HinokiProof, String> {
+        if tape.len() != self.key.relation.advice_cells().count() {
+            return Err("advice tape length differs from the key's advice reads".into());
+        }
         let next = std::cell::Cell::new(0);
-        LOWMEM.with(|flag| flag.set(true));
-        let proof = self.key.prove_with_advice(instance, inputs, move |_| {
+        let _mode = LowMemory::enter();
+        self.key.prove_with_advice(instance, inputs, move |_| {
             let value = tape[next.get()];
             next.set(next.get() + 1);
             value
-        });
-        LOWMEM.with(|flag| flag.set(false));
-        proof
+        })
     }
 
     /// The key in the form `DeviceKey::from_bytes` reads, without the
