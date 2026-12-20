@@ -270,9 +270,9 @@ fn check_words(
     assert!(prove(&small, &public, &alias).is_none());
 }
 
-#[test]
-fn separated_binary_gates_bind_words_and_reject_tampering() {
-    let key = HinokiKey::from_circuit_with_separated_binary(
+/// The key of [`Words`] that the word tests prove with.
+fn words_key() -> HinokiKey {
+    HinokiKey::from_circuit_with_separated_binary(
         4,
         &Words::default(),
         b"test separated words",
@@ -280,7 +280,12 @@ fn separated_binary_gates_bind_words_and_reject_tampering() {
         word_circuit(),
         word_profile("beep-mask-pallas-compact:6-8", Some(16)),
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn separated_binary_gates_bind_words_and_reject_tampering() {
+    let key = words_key();
     check_words(
         |cells, public, inputs| {
             let proof = key.prove_circuit_with_binary(cells, &[public], inputs);
@@ -290,6 +295,58 @@ fn separated_binary_gates_bind_words_and_reject_tampering() {
             HinokiProof::from_bytes(&key, bytes).is_some_and(|proof| key.verify(&[public], &proof))
         },
     );
+}
+
+/// The key that seeds every random draw in [`device_key_proves_as_the_stock_key`].
+#[cfg(feature = "device-key")]
+const FIXED_RANDOMNESS_KEY: [u8; 32] = [7; 32];
+
+// A device key's proofs, from the circuit or from its advice tape, equal the
+// stock key's byte for byte under the same randomness, so they pass the same
+// checks under the stock verifier.
+#[cfg(feature = "device-key")]
+#[test]
+fn device_key_proves_as_the_stock_key() {
+    use crate::plonk::hinoki::pcs::with_fixed_randomness;
+
+    let (stock, device) = (words_key(), words_key().into_device());
+    let fixed = |prove: &dyn Fn() -> Result<HinokiProof, String>| {
+        with_fixed_randomness(FIXED_RANDOMNESS_KEY, prove)
+            .ok()
+            .map(|proof| proof.to_bytes())
+    };
+    check_words(
+        |cells, public, inputs| {
+            let expected = fixed(&|| stock.prove_circuit_with_binary(cells, &[public], inputs));
+            let direct = fixed(&|| device.prove_circuit_with_binary(cells, &[public], inputs));
+            let tape = device.witness_tape(cells, &[public], inputs).unwrap();
+            let taped = fixed(&|| device.prove_with_tape(&[public], inputs, tape.clone()));
+            assert_eq!(direct, expected);
+            assert_eq!(taped, expected);
+            taped
+        },
+        |public, bytes| {
+            HinokiProof::from_bytes(&stock, bytes)
+                .is_some_and(|proof| stock.verify(&[public], &proof))
+        },
+    );
+
+    // A tape of the wrong length is an error rather than a panic.
+    let (x, y) = (0xb5, 0x6e);
+    let cells = Words {
+        x,
+        y,
+        z: mix(x, y),
+        w: Fp::ZERO,
+    };
+    let public = [Fp::from(u64::from(cells.z))];
+    let inputs = word_inputs(x, y, cells.w.to_repr());
+    let tape = device.witness_tape(&cells, &[&public], &inputs).unwrap();
+    for wrong in [&tape[1..], &[&tape[..], &[Fp::ZERO]].concat()[..]] {
+        assert!(device
+            .prove_with_tape(&[&public], &inputs, wrong.to_vec())
+            .is_err());
+    }
 }
 
 #[test]
