@@ -246,4 +246,56 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn paired_gates_match_scalar_updates_across_pages_and_tails() {
+        use crate::plonk::hinoki::{BinaryCircuit, BinaryWire};
+
+        let gate = |i: usize| F::from_bits((1 << (i % 128)) ^ (17 * i as u128 + 3));
+        let product = |i: usize| F::from_bits(u128::MAX - 37 * i as u128);
+        for count in [1, 2, 3, 63, 64, 65, 127, 128, 129] {
+            for mixed in [false, true] {
+                let mut builder = BinaryCircuit::builder();
+                let a = builder.input().unwrap();
+                let mut tail = builder.input().unwrap();
+                let c = builder.input().unwrap();
+                // Register zero is the constant, then a, tail, c and the outputs.
+                let mut expected = vec![F::ZERO; count + 4];
+                let mut previous = 2;
+                let mut p = 0;
+                for i in 0..count {
+                    let g = gate(i);
+                    expected[i + 4] += g;
+                    if mixed && i % 11 == 3 {
+                        // A linear gate advances only the gate index.
+                        expected[0] += g;
+                        tail = builder.assign(BinaryWire::constant(true), None).unwrap();
+                    } else {
+                        let l = product(p);
+                        let r = l * g;
+                        p += 1;
+                        expected[previous] += l;
+                        expected[3] += r;
+                        if mixed && i % 11 == 5 {
+                            tail = builder.and(&tail, &c).unwrap();
+                        } else {
+                            // a + (a + tail)(a + c), sharing a and c across pairs.
+                            expected[1] += g + l + r;
+                            let left = a.clone().xor(&tail).unwrap();
+                            let right = a.clone().xor(&c).unwrap();
+                            tail = builder.assign(a.clone(), Some([left, right])).unwrap();
+                        }
+                    }
+                    previous = i + 4;
+                }
+                builder.projection_boundary();
+                let circuit = builder.build();
+                let block = &circuit.projection.as_ref().unwrap().0[0];
+                assert_ne!(block.gates[0][0] & PRODUCT, 0);
+                let mut actual = vec![F::ZERO; block.work_len()];
+                block.evaluate(&mut actual, &gate, &product);
+                assert_eq!(actual, expected, "gates {count}, mixed {mixed}");
+            }
+        }
+    }
 }
