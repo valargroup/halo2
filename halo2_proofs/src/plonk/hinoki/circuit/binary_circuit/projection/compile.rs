@@ -142,8 +142,53 @@ fn shorten(
             return;
         }
     }
+    // Some wide XORs concatenate two sums, each with its own endpoints.
+    // Only try the more expensive search when the simple match failed.
+    if form.len() >= 64 {
+        let start = code.len();
+        code.push(0);
+        let skip = usize::from(form[0] == 0);
+        code.extend_from_slice(&form[..skip]);
+        let terms = &form[skip..];
+        let (left, right) = terms.split_at(terms.len() / 2);
+        if reuse_half(code, left, register, shared) && reuse_half(code, right, register, shared) {
+            code[start] = (code.len() - start - 1) as u32;
+            return;
+        }
+        code.truncate(start);
+    }
     code.push(form.len() as u32);
     code.extend_from_slice(form);
+}
+
+// Replace a matching interior by its earlier register and the terms
+// outside that interior in the earlier definition. Keep the unmatched
+// edges of this half too. Each half emits at most eleven terms.
+fn reuse_half(
+    code: &mut Vec<u32>,
+    half: &[u32],
+    register: u32,
+    shared: &HashMap<&[u32], (u32, &[u32])>,
+) -> bool {
+    for start in 0..=3 {
+        for tail in 0..=4 {
+            let end = half.len() - tail;
+            let Some(&(old, previous)) = shared.get(&half[start..end]) else {
+                continue;
+            };
+            if old >= register {
+                continue;
+            }
+            let head = 1 + usize::from(previous[0] == 0);
+            code.extend_from_slice(&half[..start]);
+            code.push(old);
+            code.extend_from_slice(&previous[..head]);
+            code.push(previous[previous.len() - 1]);
+            code.extend_from_slice(&half[end..]);
+            return true;
+        }
+    }
+    false
 }
 
 // Consecutive definitions often target the same columns, each shifted

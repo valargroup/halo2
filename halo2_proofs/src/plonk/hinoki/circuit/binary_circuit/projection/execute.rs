@@ -506,6 +506,41 @@ mod tests {
     }
 
     #[test]
+    fn wide_xor_reuses_both_halves_or_keeps_the_whole_form() {
+        use crate::plonk::hinoki::BinaryWire;
+        for second_match in [true, false] {
+            let mut builder = BinaryCircuit::builder();
+            let xs: Vec<_> = (0..64).map(|_| builder.input().unwrap()).collect();
+            let xor = |wires: &[BinaryWire]| {
+                wires
+                    .iter()
+                    .fold(BinaryWire::constant(false), |acc, x| acc.xor(x).unwrap())
+            };
+            builder
+                .derive(BinaryWire::constant(true).xor(&xor(&xs[..32])).unwrap())
+                .unwrap();
+            if second_match {
+                builder.derive(xor(&xs[34..62])).unwrap();
+            }
+            let wide = builder
+                .derive(BinaryWire::constant(true).xor(&xor(&xs)).unwrap())
+                .unwrap();
+            builder.assign(wide, None).unwrap();
+            builder.projection_boundary();
+            let circuit = builder.build();
+            let plan = circuit.projection.as_ref().unwrap();
+            let len = plan.blocks[0].definitions[0][0];
+            assert_eq!(len < 65, second_match);
+            let (slots, constant) = plan.project(|_| F::ONE, |_| unreachable!());
+            assert_eq!(constant, F::ONE);
+            assert_eq!(
+                slots.ordered().flatten().copied().collect::<Vec<_>>(),
+                vec![F::ONE; 65]
+            );
+        }
+    }
+
+    #[test]
     fn carry_at_end_of_sum_keeps_the_constant_in_the_left_factor() {
         use crate::plonk::hinoki::BinaryWire;
         let mut builder = BinaryCircuit::builder();
