@@ -280,6 +280,7 @@ impl ProductTables {
 /// point, after all opening sumcheck challenges are known.
 pub(in crate::plonk::hinoki) struct BinaryWeights<'a> {
     slots: Vec<Gf>,
+    slot_inverse: Option<Gf>,
     evaluation: Option<BinaryEvaluation<'a>>,
     start: usize,
     bindings: Option<BindingWeights<'a>>,
@@ -344,7 +345,16 @@ impl BinaryWeights<'_> {
                     bit += len;
                 }
             });
-            Gf::ZERO
+            if let Some(inverse) = self.slot_inverse {
+                // Restore the projection before adding independent cell bindings.
+                let mut projected = ProductSum::default();
+                for (sum, &column) in sums.iter_mut().zip(columns) {
+                    projected.add(std::mem::take(sum).sum(), column);
+                }
+                projected.sum() * inverse
+            } else {
+                Gf::ZERO
+            }
         };
         if let Some(bindings) = &self.bindings {
             bindings.apply(|bit, coefficient| {
@@ -368,7 +378,47 @@ struct BinaryEvaluation<'a> {
     eta: Gf,
 }
 
-impl BinaryEvaluation<'_> {
+impl<'a> BinaryEvaluation<'a> {
+    fn deferred(
+        self,
+        start: usize,
+        bindings: Option<BindingWeights<'a>>,
+    ) -> (BinaryWeights<'a>, Gf) {
+        let mut binary = BinaryWeights {
+            slots: Vec::new(),
+            slot_inverse: None,
+            evaluation: None,
+            start,
+            bindings,
+            scale: Gf::ONE,
+        };
+        let Some(plan) = self
+            .relation
+            .projection
+            .as_ref()
+            .filter(|_| self.eta != Gf::ZERO && crate::multicore::current_num_threads() == 1)
+        else {
+            let constant = self.constant();
+            binary.evaluation = Some(self);
+            return (binary, constant);
+        };
+
+        // The original weights are g, l and l * (eta * g). Scaling both
+        // tables by eta gives G, L and L * G, all scaled by the same eta.
+        // Only the high halves change. Undo the scale on the constant here
+        // and on the slot contribution at the terminal evaluation.
+        let mut gates = self.gate_weights;
+        let mut products = self.product_weights;
+        for high in gates.hi.iter_mut().chain(&mut products.hi) {
+            *high *= self.eta;
+        }
+        let (slots, constant) = plan.project(|i| gates.at(i), |i| products.at(i));
+        let inverse = self.eta.inverse();
+        binary.slots = slots;
+        binary.slot_inverse = Some(inverse);
+        (binary, constant * inverse)
+    }
+
     fn constant(&self) -> Gf {
         let [gates, left, right] = self.relation.projection_constant_indices();
         let sum = gates.fold(Gf::ZERO, |sum, i| sum + self.gate_weights.at(i));
@@ -590,20 +640,12 @@ fn project<'a>(
             product_weights,
             eta,
         };
-        target += evaluation.constant();
-        if let Some(bindings) = &bindings {
+        let (binary, constant) = evaluation.deferred(start, bindings);
+        target += constant;
+        if let Some(bindings) = &binary.bindings {
             target += bindings.apply(|_, _| {});
         }
-        return Some(SumClaimGf::deferred(
-            BinaryWeights {
-                slots: Vec::new(),
-                evaluation: Some(evaluation),
-                start,
-                bindings,
-                scale: Gf::ONE,
-            },
-            target,
-        ));
+        return Some(SumClaimGf::deferred(binary, target));
     }
 
     // Sum contributions to each circuit slot before projecting the slots
@@ -656,6 +698,7 @@ fn project<'a>(
 
     let binary = BinaryWeights {
         slots: binary_coefficients,
+        slot_inverse: None,
         evaluation: None,
         start,
         bindings,
@@ -762,6 +805,74 @@ mod tests {
     }
 
     #[test]
+    fn prepared_projection_matches_forward_evaluation() {
+        use crate::plonk::hinoki::BinaryWire;
+
+        let mut builder = BinaryCircuitBuilder::new();
+        let a = builder.input().unwrap();
+        let mut b = builder.input().unwrap();
+        builder.projection_boundary();
+        let mut previous = builder.derive(a.clone().xor(&b).unwrap()).unwrap();
+        // A block with derived wires but no new slots, followed by an empty block.
+        builder.projection_boundary();
+        builder.projection_boundary();
+        for i in 0..139 {
+            let sum = a.clone().xor(&b).unwrap().xor(&previous).unwrap();
+            let next = builder
+                .derive(sum.xor(&BinaryWire::constant(i % 3 == 0)).unwrap())
+                .unwrap();
+            let left = a.clone().xor(&b).unwrap();
+            let right = previous.clone().xor(&a).unwrap();
+            let factors = match i % 13 {
+                0 => None,
+                1 => Some([a.clone(), next.clone()]),
+                _ => Some([left, right]),
+            };
+            b = builder.assign(a.clone(), factors).unwrap();
+            previous = next;
+            if i == 68 {
+                builder.projection_boundary();
+            }
+        }
+        let circuit = builder.build();
+        assert!(circuit.projection.is_some());
+        let rows = eq_table(&[Gf::from_bits(7); 6]);
+        let columns = eq_table(&[Gf::from_bits(11), Gf::from_bits(19)]);
+        for eta in [Gf::ZERO, Gf::ONE, Gf::from_bits(31)] {
+            let mut product_weights =
+                GateWeights::factored(&vec![Gf::from_bits(23); arity(circuit.products.len())]);
+            for high in &mut product_weights.hi {
+                *high *= eta;
+            }
+            let evaluation = BinaryEvaluation {
+                relation: &circuit,
+                gate_weights: GateWeights::factored(&vec![
+                    Gf::from_bits(5);
+                    arity(circuit.gates.len())
+                ]),
+                product_weights,
+                eta,
+            };
+            let point: Vec<_> = (3..3 + circuit.bits)
+                .map(|i| rows[i % 64] * columns[i / 64])
+                .collect();
+            let expected = evaluation.evaluate(&point);
+            let constant = evaluation.constant();
+            let (mut binary, projected) = evaluation.deferred(3, None);
+            assert_eq!(
+                binary.slot_inverse.is_some(),
+                eta != Gf::ZERO && crate::multicore::current_num_threads() == 1
+            );
+            assert_eq!(projected, constant);
+            binary.scale(Gf::from_bits(17));
+            assert_eq!(
+                binary.evaluate(&rows, &columns),
+                expected * Gf::from_bits(17)
+            );
+        }
+    }
+
+    #[test]
     fn deferred_weights_match_dense_evaluation_across_column_boundaries() {
         let rows = eq_table(&[Gf::from_bits(7); 7]);
         let columns = eq_table(&[Gf::from_bits(11), Gf::from_bits(19)]);
@@ -774,6 +885,7 @@ mod tests {
         }
         let mut weights = BinaryWeights {
             slots,
+            slot_inverse: None,
             evaluation: None,
             start,
             bindings: None,

@@ -160,6 +160,10 @@ fn mix(x: u8, y: u8) -> u8 {
 /// Eight product gates with a derived operand, a committed operand and an
 /// affine part that has a constant. Rows 0 to 3 hold `x`, `y`, `z` and `w`.
 fn word_circuit() -> BinaryCircuit {
+    word_builder().build()
+}
+
+fn word_builder() -> BinaryCircuitBuilder {
     let mut builder = BinaryCircuitBuilder::new();
     let mut inputs = |count: usize| -> Vec<BinaryWire> {
         (0..count).map(|_| builder.input().unwrap()).collect()
@@ -180,7 +184,7 @@ fn word_circuit() -> BinaryCircuit {
     for (row, bits) in [&x, &y, &z, &w].into_iter().enumerate() {
         builder.bind((0, row), bits).unwrap();
     }
-    builder.build()
+    builder
 }
 
 /// The binary inputs in allocation order, with `w` as a 255-bit integer.
@@ -323,6 +327,37 @@ fn separated_binary_gates_bind_words_and_reject_tampering() {
         },
         |public, bytes| {
             HinokiProof::from_bytes(&key, bytes).is_some_and(|proof| key.verify(&[public], &proof))
+        },
+    );
+}
+
+#[test]
+fn prepared_verifier_accepts_original_proofs_and_rejects_changed_inputs() {
+    let key = |circuit| {
+        HinokiKey::from_circuit_with_separated_binary(
+            4,
+            &Words::default(),
+            b"test separated words",
+            None,
+            circuit,
+            word_profile("beep-mask-pallas-compact:6-8", Some(16)),
+        )
+        .unwrap()
+    };
+    let prover = key(word_circuit());
+    let mut builder = word_builder();
+    builder.projection_boundary();
+    let verifier = key(builder.build());
+    check_words(
+        |cells, public, inputs| {
+            prover
+                .prove_circuit_with_binary(cells, &[public], inputs)
+                .ok()
+                .map(|proof| proof.to_bytes())
+        },
+        |public, bytes| {
+            HinokiProof::from_bytes(&verifier, bytes)
+                .is_some_and(|proof| verifier.verify(&[public], &proof))
         },
     );
 }
