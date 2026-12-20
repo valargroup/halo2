@@ -309,7 +309,7 @@ mod tests {
 
     #[test]
     fn paired_gates_match_scalar_updates_across_pages_and_tails() {
-        use crate::plonk::hinoki::{BinaryCircuit, BinaryWire};
+        use crate::plonk::hinoki::BinaryWire;
 
         let gate = |i: usize| F::from_bits((1 << (i % 128)) ^ (17 * i as u128 + 3));
         let product = |i: usize| F::from_bits(u128::MAX - 37 * i as u128);
@@ -357,5 +357,62 @@ mod tests {
                 assert_eq!(actual, expected, "gates {count}, mixed {mixed}");
             }
         }
+    }
+
+    #[test]
+    fn in_place_projection_matches_separate_scratch_and_output() {
+        use crate::plonk::hinoki::BinaryWire;
+
+        let mut builder = BinaryCircuit::builder();
+        let x = builder.input().unwrap();
+        let mut tail = builder.input().unwrap();
+        builder.projection_boundary();
+        // Alternate long and short blocks. Each derived-only block sends
+        // weights across the boundary without consuming any output slots.
+        for width in [1, 65, 2, 127, 3, 64, 1] {
+            let mixed = builder.derive(x.clone().xor(&tail).unwrap()).unwrap();
+            builder.projection_boundary();
+            builder.projection_boundary();
+            for _ in 0..width {
+                let linear = mixed.clone().xor(&BinaryWire::constant(true)).unwrap();
+                tail = builder.assign(linear, Some([tail, x.clone()])).unwrap();
+            }
+            builder.projection_boundary();
+        }
+        let circuit = builder.build();
+        let plan = circuit.projection.as_ref().unwrap();
+        let gate = |i: usize| F::from_bits(19 * i as u128 + 1);
+        let product = |i: usize| F::from_bits(u128::MAX - i as u128);
+
+        // Use the old layout. Every block gets fresh scratch registers and
+        // copies just its committed slots to their natural circuit positions.
+        let mut expected = vec![F::ZERO; circuit.bits];
+        let mut pending = vec![Vec::new(); plan.0.len()];
+        let mut constant = F::ZERO;
+        for (i, block) in plan.0.iter().enumerate().rev() {
+            let mut work = vec![F::ZERO; block.work_len()];
+            block.evaluate(&mut work, &gate, &product);
+            constant += block.finish(i, &mut work, &mut pending);
+            expected[block.slots.clone()].copy_from_slice(&work[1..1 + block.slots.len()]);
+        }
+
+        let check = || {
+            assert_eq!(crate::multicore::current_num_threads(), 1);
+            let (slots, actual) = plan.project(gate, product);
+            assert_eq!(actual, constant);
+            assert_eq!(slots.len(), expected.len());
+            assert_eq!(
+                slots.ordered().flatten().copied().collect::<Vec<_>>(),
+                expected
+            );
+        };
+        #[cfg(feature = "multicore")]
+        maybe_rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap()
+            .install(check);
+        #[cfg(not(feature = "multicore"))]
+        check();
     }
 }
