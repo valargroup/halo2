@@ -276,18 +276,25 @@ impl ProductTables {
     }
 }
 
-/// The verifier can evaluate these coefficients in slot order at the terminal
-/// point, after all opening sumcheck challenges are known.
+/// Dense coefficients belong to the prover. The verifier either evaluates
+/// the circuit at the terminal point or holds a rescaled projection.
+enum BinaryProjection<'a> {
+    Forward(BinaryEvaluation<'a>),
+    Prepared { slots: Vec<Gf>, inverse: Gf },
+}
+
 pub(in crate::plonk::hinoki) struct BinaryWeights<'a> {
-    slots: Vec<Gf>,
-    slot_inverse: Option<Gf>,
-    evaluation: Option<BinaryEvaluation<'a>>,
-    start: usize,
-    bindings: Option<BindingWeights<'a>>,
+    projection: BinaryProjection<'a>,
+    layout: SlotLayout<'a>,
     scale: Gf,
 }
 
-impl BinaryWeights<'_> {
+struct SlotLayout<'a> {
+    start: usize,
+    bindings: Option<BindingWeights<'a>>,
+}
+
+impl SlotLayout<'_> {
     fn for_each_address(&self, len: usize, mut visit: impl FnMut(usize, usize)) {
         if let Some(bindings) = &self.bindings {
             for (bit, len) in bindings.placement.address_runs() {
@@ -298,8 +305,7 @@ impl BinaryWeights<'_> {
         }
     }
 
-    fn for_each_run(&self, mut visit: impl FnMut(usize, &[Gf])) {
-        let mut weights = self.slots.as_slice();
+    fn for_each_run(&self, mut weights: &[Gf], mut visit: impl FnMut(usize, &[Gf])) {
         self.for_each_address(weights.len(), |bit, len| {
             let (run, rest) = weights.split_at(len);
             visit(bit, run);
@@ -308,6 +314,42 @@ impl BinaryWeights<'_> {
         debug_assert!(weights.is_empty());
     }
 
+    fn evaluate_slots(
+        &self,
+        slots: &[Gf],
+        rows: &[Gf],
+        columns: &[Gf],
+        sums: &mut [ProductSum],
+    ) -> Gf {
+        let row_mask = rows.len() - 1;
+        let row_log = rows.len().ilog2();
+        self.for_each_run(slots, |mut bit, mut coefficients| {
+            while !coefficients.is_empty() {
+                let row = bit & row_mask;
+                let len = coefficients.len().min(rows.len() - row);
+                let sum = &mut sums[bit >> row_log];
+                for (&coefficient, &weight) in coefficients[..len].iter().zip(&rows[row..row + len])
+                {
+                    sum.add(coefficient, weight);
+                }
+                coefficients = &coefficients[len..];
+                bit += len;
+            }
+        });
+        fold_columns(sums, columns)
+    }
+}
+
+// Empty the accumulators so the independent bindings can reuse them.
+fn fold_columns(sums: &mut [ProductSum], columns: &[Gf]) -> Gf {
+    let mut total = ProductSum::default();
+    for (sum, &column) in sums.iter_mut().zip(columns) {
+        total.add(std::mem::take(sum).sum(), column);
+    }
+    total.sum()
+}
+
+impl BinaryWeights<'_> {
     pub(in crate::plonk::hinoki) fn scale(&mut self, scalar: Gf) {
         self.scale *= scalar;
     }
@@ -317,55 +359,34 @@ impl BinaryWeights<'_> {
         let row_log = rows.len().ilog2();
         let mut sums = Vec::with_capacity(columns.len());
         sums.resize_with(columns.len(), ProductSum::default);
-        let evaluation = if let Some(evaluation) = &self.evaluation {
-            let mut slots = Vec::with_capacity(evaluation.relation.bits);
-            self.for_each_address(evaluation.relation.bits, |mut bit, mut len| {
-                while len != 0 {
-                    let row = bit & row_mask;
-                    let count = len.min(rows.len() - row);
-                    let column = columns[bit >> row_log];
-                    slots.extend(rows[row..row + count].iter().map(|&r| column * r));
-                    bit += count;
-                    len -= count;
-                }
-            });
-            evaluation.evaluate(&slots)
-        } else {
-            self.for_each_run(|mut bit, mut coefficients| {
-                while !coefficients.is_empty() {
-                    let row = bit & row_mask;
-                    let len = coefficients.len().min(rows.len() - row);
-                    let sum = &mut sums[bit >> row_log];
-                    for (&coefficient, &weight) in
-                        coefficients[..len].iter().zip(&rows[row..row + len])
-                    {
-                        sum.add(coefficient, weight);
-                    }
-                    coefficients = &coefficients[len..];
-                    bit += len;
-                }
-            });
-            if let Some(inverse) = self.slot_inverse {
-                // Restore the projection before adding independent cell bindings.
-                let mut projected = ProductSum::default();
-                for (sum, &column) in sums.iter_mut().zip(columns) {
-                    projected.add(std::mem::take(sum).sum(), column);
-                }
-                projected.sum() * inverse
-            } else {
-                Gf::ZERO
+        let mut value = match &self.projection {
+            BinaryProjection::Forward(evaluation) => {
+                let mut slots = Vec::with_capacity(evaluation.relation.bits);
+                self.layout
+                    .for_each_address(evaluation.relation.bits, |mut bit, mut len| {
+                        while len != 0 {
+                            let row = bit & row_mask;
+                            let count = len.min(rows.len() - row);
+                            let column = columns[bit >> row_log];
+                            slots.extend(rows[row..row + count].iter().map(|&r| column * r));
+                            bit += count;
+                            len -= count;
+                        }
+                    });
+                evaluation.evaluate(&slots)
+            }
+            BinaryProjection::Prepared { slots, inverse } => {
+                // Restore the slot contribution before adding independent bindings.
+                self.layout.evaluate_slots(slots, rows, columns, &mut sums) * *inverse
             }
         };
-        if let Some(bindings) = &self.bindings {
+        if let Some(bindings) = &self.layout.bindings {
             bindings.apply(|bit, coefficient| {
                 sums[bit >> row_log].add(coefficient, rows[bit & row_mask]);
             });
+            value += fold_columns(&mut sums, columns);
         }
-        let mut total = ProductSum::default();
-        for (sum, &column) in sums.into_iter().zip(columns) {
-            total.add(sum.sum(), column);
-        }
-        (total.sum() + evaluation) * self.scale
+        value * self.scale
     }
 }
 
@@ -384,12 +405,9 @@ impl<'a> BinaryEvaluation<'a> {
         start: usize,
         bindings: Option<BindingWeights<'a>>,
     ) -> (BinaryWeights<'a>, Gf) {
-        let mut binary = BinaryWeights {
-            slots: Vec::new(),
-            slot_inverse: None,
-            evaluation: None,
-            start,
-            bindings,
+        let weights = |projection| BinaryWeights {
+            projection,
+            layout: SlotLayout { start, bindings },
             scale: Gf::ONE,
         };
         let Some(plan) = self
@@ -399,8 +417,7 @@ impl<'a> BinaryEvaluation<'a> {
             .filter(|_| self.eta != Gf::ZERO)
         else {
             let constant = self.constant();
-            binary.evaluation = Some(self);
-            return (binary, constant);
+            return (weights(BinaryProjection::Forward(self)), constant);
         };
 
         // The original weights are g, l and l * (eta * g). Scaling both
@@ -414,9 +431,10 @@ impl<'a> BinaryEvaluation<'a> {
         }
         let (slots, constant) = plan.project(|i| gates.at(i), |i| products.at(i));
         let inverse = self.eta.inverse();
-        binary.slots = slots;
-        binary.slot_inverse = Some(inverse);
-        (binary, constant * inverse)
+        (
+            weights(BinaryProjection::Prepared { slots, inverse }),
+            constant * inverse,
+        )
     }
 
     fn constant(&self) -> Gf {
@@ -642,7 +660,7 @@ fn project<'a>(
         };
         let (binary, constant) = evaluation.deferred(start, bindings);
         target += constant;
-        if let Some(bindings) = &binary.bindings {
+        if let Some(bindings) = &binary.layout.bindings {
             target += bindings.apply(|_, _| {});
         }
         return Some(SumClaimGf::deferred(binary, target));
@@ -696,23 +714,17 @@ fn project<'a>(
     }
     drop(derived);
 
-    let binary = BinaryWeights {
-        slots: binary_coefficients,
-        slot_inverse: None,
-        evaluation: None,
-        start,
-        bindings,
-        scale: Gf::ONE,
-    };
-
+    let layout = SlotLayout { start, bindings };
     let mut coefficients = Projection {
         rows: columns.clone().map(|_| vec![Gf::ZERO; rows]).collect(),
         row_log: shape.log_rows(),
         first_bit: columns.start * rows,
     };
-    binary.for_each_run(|bit, run| coefficients.copy_run(bit, run));
-    drop(binary.slots);
-    if let Some(bindings) = binary.bindings {
+    layout.for_each_run(&binary_coefficients, |bit, run| {
+        coefficients.copy_run(bit, run)
+    });
+    drop(binary_coefficients);
+    if let Some(bindings) = layout.bindings {
         target += bindings.apply(|bit, weight| coefficients.add_bit(bit, weight));
     }
 
@@ -870,7 +882,10 @@ mod tests {
             let expected = evaluation.evaluate(&point);
             let constant = evaluation.constant();
             let (mut binary, projected) = evaluation.deferred(3, None);
-            assert_eq!(binary.slot_inverse.is_some(), eta != Gf::ZERO);
+            assert_eq!(
+                matches!(binary.projection, BinaryProjection::Prepared { .. }),
+                eta != Gf::ZERO
+            );
             assert_eq!(projected, constant);
             binary.scale(Gf::from_bits(17));
             assert_eq!(
@@ -892,11 +907,14 @@ mod tests {
             expected += coefficient * rows[bit % rows.len()] * columns[bit / rows.len()];
         }
         let mut weights = BinaryWeights {
-            slots,
-            slot_inverse: None,
-            evaluation: None,
-            start,
-            bindings: None,
+            projection: BinaryProjection::Prepared {
+                slots,
+                inverse: Gf::ONE,
+            },
+            layout: SlotLayout {
+                start,
+                bindings: None,
+            },
             scale: Gf::ONE,
         };
         let beta = Gf::from_bits(31);
