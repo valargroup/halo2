@@ -1,5 +1,6 @@
 //! Place the arithmetic witness in a prefix of the packed commitment.
 
+use crate::plonk::hinoki::circuit::binary_circuit::projection::SlotOrder;
 use std::collections::BTreeSet;
 
 use super::{word_from_bits, Atom, Compiler, Fp, Packed, PrimeField, Slot, Value, WordShape};
@@ -159,6 +160,7 @@ impl BinaryAddresses {
 
 pub(in crate::plonk::hinoki) struct SeparatedBinary {
     addresses: BinaryAddresses,
+    pub order: Option<SlotOrder>,
     pub arithmetic_bits: usize,
     pub projection_start: usize,
     pub end: usize,
@@ -167,14 +169,26 @@ pub(in crate::plonk::hinoki) struct SeparatedBinary {
 
 impl SeparatedBinary {
     pub fn address(&self, binary_slot: usize) -> usize {
-        self.addresses.address(binary_slot) as usize
+        self.addresses.address(
+            self.order
+                .as_ref()
+                .map_or(binary_slot, |o| o.index(binary_slot)),
+        ) as usize
     }
 
-    /// Contiguous packed address ranges in binary slot order.
+    /// Contiguous packed address ranges in packing order. When the prefix
+    /// is evaluated in factored form, visit just the remaining slots.
     pub(in crate::plonk::hinoki) fn address_runs(
         &self,
+        len: usize,
     ) -> impl Iterator<Item = (usize, usize)> + '_ {
-        self.addresses.runs()
+        let mut skip = self.addresses.len - len;
+        assert!(skip == 0 || self.order.as_ref().is_some_and(|o| skip == o.prefix));
+        self.addresses.runs().filter_map(move |(bit, n)| {
+            let omitted = skip.min(n);
+            skip -= omitted;
+            (omitted < n).then_some((bit + omitted, n - omitted))
+        })
     }
 
     pub(super) fn pack_witness(
@@ -183,6 +197,8 @@ impl SeparatedBinary {
         packed: &mut Packed,
     ) -> Result<(), &'static str> {
         assert_eq!(bits.len(), self.addresses.len);
+        let reordered = self.order.as_ref().map(|o| o.reorder(bits));
+        let bits = reordered.as_deref().unwrap_or(bits);
         for (block, bits) in self.addresses.blocks.iter().zip(bits.chunks(ADDRESS_BLOCK)) {
             block.pack(bits, packed)?;
         }
@@ -199,7 +215,7 @@ impl SeparatedBinary {
         number(hasher, self.end);
         number(hasher, self.addresses.len);
         for slot in 0..self.addresses.len {
-            hasher.update(&self.addresses.address(slot).to_le_bytes());
+            hasher.update(&(self.address(slot) as u32).to_le_bytes());
         }
         number(hasher, self.bindings.len());
         for binding in &self.bindings {
@@ -289,8 +305,18 @@ impl Compiler {
             .ok_or("binary witness too large")?;
         // The bound cells were allocated in the original Pallas prefix. The
         // remaining slots have only the two binary placement classes.
-        let binary_addresses =
-            BinaryAddresses::from_regions(&region[offset..], binary_start, arithmetic_bits);
+        let classes = &region[offset..];
+        let order = self.relation.binary.projection.as_ref().and_then(|plan| {
+            plan.slot_order(rows, |range| {
+                classes[range].iter().all(|&c| c == BINARY_ONLY as u8)
+            })
+        });
+        let reordered = order.as_ref().map(|o| o.reorder(classes));
+        let binary_addresses = BinaryAddresses::from_regions(
+            reordered.as_deref().unwrap_or(classes),
+            binary_start,
+            arithmetic_bits,
+        );
         if std::env::var_os("HALO2_FULL_BITZ_TRACE").is_some() {
             eprintln!(
                 "separated binary witness arithmetic_bits={live_arithmetic} arithmetic_padding={} word_addition_bits={} binary_only_bits={}",
@@ -342,6 +368,7 @@ impl Compiler {
         self.relation.binary_start = binary_start;
         self.relation.separated_binary = Some(SeparatedBinary {
             addresses: binary_addresses,
+            order,
             arithmetic_bits,
             projection_start,
             end,

@@ -597,7 +597,9 @@ impl BinaryCircuitBuilder {
     /// Group identical projection blocks in the gate and product sumchecks.
     ///
     /// This changes the key digest and requires fresh proofs. Witness
-    /// computation and public bindings keep their original order. Call
+    /// computation and public bindings keep their original order. In a
+    /// separated witness, groups containing only binary slots also share
+    /// low coordinates in the packed commitment. Call
     /// [`Self::projection_boundary`] around each repeatable block.
     pub fn with_aligned_projection(mut self) -> Self {
         self.align = true;

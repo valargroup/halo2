@@ -320,7 +320,7 @@ struct SlotLayout<'a> {
 impl SlotLayout<'_> {
     fn for_each_address(&self, len: usize, mut visit: impl FnMut(usize, usize)) {
         if let Some(bindings) = &self.bindings {
-            for (bit, len) in bindings.placement.address_runs() {
+            for (bit, len) in bindings.placement.address_runs(len) {
                 visit(bit, len);
             }
         } else {
@@ -447,7 +447,11 @@ impl BinaryWeights<'_> {
             }
             BinaryProjection::Prepared { slots, inverse } => {
                 // Restore the slot contribution before adding independent bindings.
-                self.layout.evaluate_slots(slots, rows, columns, &mut sums) * *inverse
+                let mut value = self.layout.evaluate_slots(slots, rows, columns, &mut sums);
+                if let Some(bindings) = &self.layout.bindings {
+                    value += slots.shared_value(rows, columns, |i| bindings.placement.address(i));
+                }
+                value * *inverse
             }
         };
         if let Some(bindings) = &self.layout.bindings {
@@ -475,6 +479,7 @@ impl<'a> BinaryEvaluation<'a> {
         start: usize,
         bindings: Option<BindingWeights<'a>>,
     ) -> (BinaryWeights<'a>, Gf) {
+        let order = bindings.as_ref().and_then(|b| b.placement.order.as_ref());
         let weights = |projection| BinaryWeights {
             projection,
             layout: SlotLayout { start, bindings },
@@ -507,7 +512,7 @@ impl<'a> BinaryEvaluation<'a> {
             *high *= scale;
         }
         let (slots, constant) = plan
-            .aligned_project((&gates.lo, &gates.hi), (&products.lo, &products.hi))
+            .aligned_project((&gates.lo, &gates.hi), (&products.lo, &products.hi), order)
             .unwrap_or_else(|| plan.project(|i| gates.at(i), |i| products.at(i)));
         let inverse = scale.inverse();
         (
@@ -795,6 +800,9 @@ fn project<'a>(
     }
     drop(derived);
 
+    if let Some(order) = placement.and_then(|p| p.order.as_ref()) {
+        binary_coefficients = order.reorder(&binary_coefficients);
+    }
     let layout = SlotLayout { start, bindings };
     let mut coefficients = Projection {
         rows: columns.clone().map(|_| vec![Gf::ZERO; rows]).collect(),
@@ -1063,10 +1071,40 @@ mod tests {
                 let (expected, constant) =
                     plan.project(|i| gates.at(g[i] as usize), |i| products.at(l[i] as usize));
                 let (actual, value) = plan
-                    .aligned_project((&gates.lo, &gates.hi), (&products.lo, &products.hi))
+                    .aligned_project((&gates.lo, &gates.hi), (&products.lo, &products.hi), None)
                     .unwrap();
                 assert_eq!(value, constant);
                 assert!(actual.ordered().flatten().eq(expected.ordered().flatten()));
+                // Include the ordinary tail, imports from the next block,
+                // and groups crossing many packed column boundaries.
+                let rows = eq_table(&[Gf::from_bits(17); 6]);
+                let cols = eq_table(&[Gf::from_bits(11); 5]);
+                assert!(plan.slot_order(8, |_| true).is_none());
+                assert!(plan.slot_order(rows.len(), |_| false).is_none());
+                let order = plan.slot_order(rows.len(), |_| true).unwrap();
+                let (compact, offset) = plan
+                    .aligned_project(
+                        (&gates.lo, &gates.hi),
+                        (&products.lo, &products.hi),
+                        Some(&order),
+                    )
+                    .unwrap();
+                assert_eq!(offset, constant);
+                let dense = expected.ordered().flatten().copied().collect::<Vec<_>>();
+                let packed = order.reorder(&dense);
+                let mut indices = order.reorder(&(0..dense.len()).collect::<Vec<_>>());
+                for i in 0..dense.len() {
+                    assert_eq!(indices[order.index(i)], i);
+                }
+                indices.sort_unstable();
+                assert!(indices.into_iter().eq(0..dense.len()));
+                assert!(compact.ordered().flatten().eq(&packed[order.prefix..]));
+                let address = |slot| rows.len() + order.index(slot);
+                let mut total = Gf::ZERO;
+                for (i, &x) in packed[..order.prefix].iter().enumerate() {
+                    total += x * rows[i % rows.len()] * cols[1 + i / rows.len()];
+                }
+                assert_eq!(compact.shared_value(&rows, &cols, address), total);
             }
         }
     }

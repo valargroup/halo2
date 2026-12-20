@@ -1,6 +1,7 @@
 //! Interleave repeated blocks over the low coordinates of both sumchecks.
 //! Only the index assignments are part of the key. All weights are proof-local.
 
+pub(super) mod slots;
 use super::{Plan, ProjectedSlots};
 use crate::plonk::hinoki::{
     binary_field::{ProductSum, F128 as F},
@@ -26,6 +27,12 @@ pub(super) struct Layout {
 }
 
 impl Plan {
+    pub(super) fn grouped(&self, i: usize) -> bool {
+        self.alignment
+            .as_ref()
+            .is_some_and(|a| a.positions[i].width > 1)
+    }
+
     pub(in crate::plonk::hinoki) fn is_aligned(&self) -> bool {
         self.alignment.is_some()
     }
@@ -189,6 +196,7 @@ impl Plan {
         &self,
         g: (&[F], &[F]),
         l: (&[F], &[F]),
+        order: Option<&slots::SlotOrder>,
     ) -> Option<(ProjectedSlots<'_>, F)> {
         let layout = self.alignment.as_ref()?;
         let gates = Table(g.0, g.1);
@@ -227,15 +235,21 @@ impl Plan {
             })
             .collect();
 
-        let bits = self.blocks.last()?.slots.end;
-        let mut buffer = vec![F::ZERO; bits + 1];
+        let prefix = order.map_or(0, |o| o.prefix);
+        let mut buffer = vec![F::ZERO; self.blocks.last()?.slots.end - prefix];
+        let mut end = buffer.len();
+        let mut offsets = vec![0; self.blocks.len()];
+        let mut updates = Vec::new();
         let mut pending = vec![vec![]; self.blocks.len()];
         let mut constant = F::ZERO;
         let mut scratch = vec![];
         for (i, b) in self.blocks.iter().enumerate().rev() {
             let p = layout.positions[i];
-            let start = bits - b.slots.end + 1;
-            let output = &mut buffer[start..start + b.slots.len()];
+            let n = b.slots.len();
+            if p.width == 1 || order.is_none() {
+                end -= n;
+            }
+            offsets[i] = end;
             if p.width == 1 {
                 scratch.clear();
                 scratch.resize(b.work_len(), F::ZERO);
@@ -243,7 +257,7 @@ impl Plan {
                     products.at(p.product + (j - b.product))
                 });
                 constant += b.finish(i, &mut scratch, &mut pending);
-                output.copy_from_slice(&scratch[1..1 + output.len()]);
+                buffer[end..end + n].copy_from_slice(&scratch[1..1 + n]);
                 continue;
             }
             let t = &templates[p.group];
@@ -257,21 +271,30 @@ impl Plan {
                 sum.sum()
             };
             constant += combine(0);
-            for (j, w) in output.iter_mut().enumerate() {
-                *w = combine(j + 1)
-            }
-            for (register, weight) in std::mem::take(&mut pending[i]) {
-                output[register - 1] += weight;
+            if order.is_some() {
+                if !pending[i].is_empty() {
+                    updates.push((i, std::mem::take(&mut pending[i])));
+                }
+            } else {
+                let output = &mut buffer[end..end + n];
+                for (j, w) in output.iter_mut().enumerate() {
+                    *w = combine(j + 1)
+                }
+                for (register, weight) in std::mem::take(&mut pending[i]) {
+                    output[register - 1] += weight;
+                }
             }
             for (j, &(owner, r)) in b.imports.iter().enumerate() {
-                pending[owner].push((r, combine(1 + output.len() + j)));
+                pending[owner].push((r, combine(1 + n + j)));
             }
         }
+        assert_eq!(end, 0);
         Some((
             ProjectedSlots {
                 plan: self,
                 buffer,
-                offsets: None,
+                offsets: Some(offsets),
+                shared: order.map(|_| slots::Shared { templates, updates }),
             },
             constant,
         ))

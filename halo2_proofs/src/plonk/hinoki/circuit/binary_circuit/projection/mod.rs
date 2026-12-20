@@ -10,6 +10,7 @@ mod compile;
 mod execute;
 mod schedule;
 
+pub(in crate::plonk::hinoki) use aligned::slots::SlotOrder;
 pub(in crate::plonk::hinoki) use execute::ProjectedSlots;
 
 use std::{

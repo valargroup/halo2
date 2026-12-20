@@ -9,10 +9,25 @@ pub(in crate::plonk::hinoki) struct ProjectedSlots<'a> {
     pub(super) plan: &'a Plan,
     pub(super) buffer: Vec<F>,
     pub(super) offsets: Option<Vec<usize>>,
+    pub(super) shared: Option<super::aligned::slots::Shared>,
 }
 
 impl ProjectedSlots<'_> {
+    pub(in crate::plonk::hinoki) fn shared_value(
+        &self,
+        rows: &[F],
+        columns: &[F],
+        address: impl Fn(usize) -> usize,
+    ) -> F {
+        self.shared
+            .as_ref()
+            .map_or(F::ZERO, |s| s.evaluate(self.plan, rows, columns, address))
+    }
+
     pub(in crate::plonk::hinoki) fn len(&self) -> usize {
+        if self.shared.is_some() {
+            return self.buffer.len();
+        }
         self.plan.blocks.last().map_or(0, |block| block.slots.end)
     }
 
@@ -21,7 +36,9 @@ impl ProjectedSlots<'_> {
             .blocks
             .iter()
             .enumerate()
-            .filter(|(_, block)| !block.slots.is_empty())
+            .filter(|(i, block)| {
+                !block.slots.is_empty() && (self.shared.is_none() || !self.plan.grouped(*i))
+            })
             .map(|(i, block)| {
                 let start = match &self.offsets {
                     Some(offsets) => offsets[i],
@@ -71,6 +88,7 @@ impl Plan {
                 plan: self,
                 buffer,
                 offsets: None,
+                shared: None,
             },
             constant,
         )
@@ -182,6 +200,7 @@ impl Plan {
                 plan: self,
                 buffer,
                 offsets: Some(offsets),
+                shared: None,
             },
             constant,
         )
