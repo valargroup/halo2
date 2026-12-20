@@ -743,6 +743,129 @@ mod tests {
     use super::*;
     use crate::plonk::hinoki::BinaryCircuitBuilder;
 
+    // Traverse the original circuit directly, independent of the compiled
+    // plan's instruction encoding, rescaling and block layout.
+    fn transpose(evaluation: &BinaryEvaluation<'_>) -> (Vec<Gf>, Gf) {
+        let relation = evaluation.relation;
+        let gate_weights = &evaluation.gate_weights;
+        let product_weights = &evaluation.product_weights;
+        let eta = evaluation.eta;
+        let mut slots = vec![Gf::ZERO; relation.bits];
+        let mut derived = vec![Gf::ZERO; relation.derived.len()];
+        let mut constant = Gf::ZERO;
+        let mut product = 0;
+        for (i, (gate, factors)) in relation.gates_with_products().enumerate() {
+            let weight = gate_weights.at(i);
+            slots[gate.output as usize] += weight;
+            constant += accumulate(relation, &mut slots, &mut derived, &gate.linear, weight);
+            if let Some([left, right]) = factors {
+                let product_weight = product_weights.at(product);
+                constant += accumulate(relation, &mut slots, &mut derived, left, product_weight);
+                constant += accumulate(
+                    relation,
+                    &mut slots,
+                    &mut derived,
+                    right,
+                    product_weight * (eta * weight),
+                );
+                product += 1;
+            }
+        }
+        for (i, affine) in relation.derived.iter().enumerate().rev() {
+            let weight = derived[i];
+            constant += accumulate(relation, &mut slots, &mut derived, affine, weight);
+        }
+
+        (slots, constant)
+    }
+
+    #[test]
+    fn prepared_coefficients_match_transpose_on_seeded_circuits() {
+        use crate::plonk::hinoki::{binary_field::dot, BinaryWire};
+        use proptest::{
+            prelude::Rng,
+            test_runner::{RngAlgorithm, TestRng},
+        };
+
+        for seed in 0..=u8::MAX {
+            let mut rng = TestRng::from_seed(RngAlgorithm::ChaCha, &[seed; 32]);
+            let mut builder = BinaryCircuitBuilder::new();
+            let mut wires: Vec<_> = (0..rng.random_range(2..=8))
+                .map(|_| builder.input().unwrap())
+                .collect();
+            builder.projection_boundary();
+            let count = rng.random_range(0..=96);
+            for _ in 0..count {
+                let mut pick = || wires[rng.random_range(0..wires.len())].clone();
+                let (a, b, c) = (pick(), pick(), pick());
+                let mixed = a
+                    .clone()
+                    .xor(&b)
+                    .unwrap()
+                    .xor(&BinaryWire::constant(rng.random()))
+                    .unwrap();
+                let d = builder.derive(mixed).unwrap();
+                if rng.random_bool(0.25) {
+                    builder.projection_boundary();
+                }
+                let factors = match rng.random_range(0..3) {
+                    0 => None,
+                    1 => Some([d.clone(), c]),
+                    _ => Some([a.clone().xor(&b).unwrap(), a.clone().xor(&c).unwrap()]),
+                };
+                let out = builder.assign(a, factors).unwrap();
+                wires.extend([d, out]);
+                if rng.random_bool(0.25) {
+                    builder.projection_boundary();
+                }
+            }
+            let circuit = builder.build();
+            let eta = match seed % 8 {
+                0 => Gf::ZERO,
+                1 => Gf::ONE,
+                _ => Gf::from_bits(rng.random()),
+            };
+            let mut coordinates = |n| {
+                (0..n)
+                    .map(|_| Gf::from_bits(rng.random()))
+                    .collect::<Vec<_>>()
+            };
+            let mut product_weights =
+                GateWeights::factored(&coordinates(arity(circuit.products.len())));
+            for high in &mut product_weights.hi {
+                *high *= eta;
+            }
+            let evaluation = BinaryEvaluation {
+                relation: &circuit,
+                gate_weights: GateWeights::factored(&coordinates(arity(circuit.gates.len()))),
+                product_weights,
+                eta,
+            };
+            let (expected, constant) = transpose(&evaluation);
+            let rows = eq_table(&coordinates(4));
+            let cols = eq_table(&coordinates(3));
+            let start = rng.random_range(0..rows.len());
+            let point: Vec<_> = (start..start + circuit.bits)
+                .map(|i| rows[i % rows.len()] * cols[i / rows.len()])
+                .collect();
+            let value = dot(&expected, &point);
+            assert_eq!(evaluation.evaluate(&point), value, "seed {seed}");
+            let (mut binary, projected) = evaluation.deferred(start, None);
+            assert_eq!(constant, projected, "seed {seed}");
+            match &binary.projection {
+                BinaryProjection::Forward(_) => assert_eq!(eta, Gf::ZERO, "seed {seed}"),
+                BinaryProjection::Prepared { slots, inverse } => {
+                    assert_ne!(eta, Gf::ZERO, "seed {seed}");
+                    let actual: Vec<_> = slots.iter().map(|&v| v * *inverse).collect();
+                    assert_eq!(actual, expected, "seed {seed}");
+                }
+            }
+            let scale = Gf::from_bits(rng.random());
+            binary.scale(scale);
+            assert_eq!(binary.evaluate(&rows, &cols), value * scale, "seed {seed}");
+        }
+    }
+
     #[test]
     fn forward_evaluation_matches_transposed_projection() {
         use crate::plonk::hinoki::{binary_field::dot, BinaryWire};
@@ -777,38 +900,13 @@ mod tests {
         for high in &mut product_weights.hi {
             *high *= eta;
         }
-        let mut slots = vec![Gf::ZERO; relation.bits];
-        let mut derived = vec![Gf::ZERO; relation.derived.len()];
-        let mut constant = Gf::ZERO;
-        let mut product = 0;
-        for (i, (gate, factors)) in relation.gates_with_products().enumerate() {
-            let weight = gate_weights.at(i);
-            slots[gate.output as usize] += weight;
-            constant += accumulate(&relation, &mut slots, &mut derived, &gate.linear, weight);
-            if let Some([left, right]) = factors {
-                let product_weight = product_weights.at(product);
-                constant += accumulate(&relation, &mut slots, &mut derived, left, product_weight);
-                constant += accumulate(
-                    &relation,
-                    &mut slots,
-                    &mut derived,
-                    right,
-                    product_weight * (eta * weight),
-                );
-                product += 1;
-            }
-        }
-        for (i, affine) in relation.derived.iter().enumerate().rev() {
-            let weight = derived[i];
-            constant += accumulate(&relation, &mut slots, &mut derived, affine, weight);
-        }
-
         let evaluation = BinaryEvaluation {
             relation: &relation,
             gate_weights,
             product_weights,
             eta,
         };
+        let (slots, constant) = transpose(&evaluation);
         assert_eq!(evaluation.constant(), constant);
         let point: Vec<_> = (0..relation.bits)
             .map(|i| Gf::from_bits((77 * i as u128 + 2) ^ (1 << (i % 128))))
@@ -828,7 +926,7 @@ mod tests {
         compare_prepared_projection(|i| i % 7 == 2 || i % 13 == 0);
     }
 
-    fn compare_prepared_projection(cut: impl Fn(usize) -> bool) {
+    fn projection_circuit(cut: impl Fn(usize) -> bool) -> BinaryCircuit {
         use crate::plonk::hinoki::BinaryWire;
 
         let mut builder = BinaryCircuitBuilder::new();
@@ -857,7 +955,35 @@ mod tests {
                 builder.projection_boundary();
             }
         }
-        let circuit = builder.build();
+        builder.build()
+    }
+
+    #[cfg(feature = "multicore")]
+    #[test]
+    fn projection_is_identical_across_worker_counts() {
+        let circuit = projection_circuit(|i| i % 7 == 2 || i % 13 == 0);
+        let plan = circuit.projection.as_ref().unwrap();
+        let run = |workers| {
+            maybe_rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap()
+                .install(|| {
+                    assert_eq!(crate::multicore::current_num_threads(), workers);
+                    plan.project(
+                        |i| Gf::from_bits(17 * i as u128 + 1),
+                        |i| Gf::from_bits(u128::MAX - 29 * i as u128),
+                    )
+                })
+        };
+        let serial = run(1);
+        for workers in [2, 3, 4, 7, 8] {
+            assert_eq!(run(workers), serial, "{workers} workers");
+        }
+    }
+
+    fn compare_prepared_projection(cut: impl Fn(usize) -> bool) {
+        let circuit = projection_circuit(cut);
         assert!(circuit.projection.is_some());
         let rows = eq_table(&[Gf::from_bits(7); 6]);
         let columns = eq_table(&[Gf::from_bits(11), Gf::from_bits(19)]);
