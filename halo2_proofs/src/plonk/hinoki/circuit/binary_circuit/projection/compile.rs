@@ -75,6 +75,16 @@ fn shared_sum(
         (_, &[2, first, c]) if first == a && c != u32::MAX => {
             lookup.extend_from_slice(left);
             lookup.push(c);
+            // A sum built as rest + c + a also represents (a + rest) + c.
+            // Try the original order first and keep a leading constant fixed.
+            if let Some(&sum) = sums.get(lookup.as_slice()) {
+                return (sum & PRODUCT == 0).then_some([out | PRODUCT, a | PRODUCT, sum, c]);
+            }
+            let start = usize::from(left.first() == Some(&0));
+            if left.get(start) != Some(&a) {
+                return None;
+            }
+            lookup[start..].rotate_left(1);
             (lookup.as_slice(), 0, c)
         }
         // The first bit has no incoming carry.

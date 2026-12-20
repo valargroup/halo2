@@ -506,6 +506,30 @@ mod tests {
     }
 
     #[test]
+    fn carry_at_end_of_sum_keeps_the_constant_in_the_left_factor() {
+        use crate::plonk::hinoki::BinaryWire;
+        let mut builder = BinaryCircuit::builder();
+        let a = builder.input().unwrap();
+        let b = builder.input().unwrap();
+        let c = builder.input().unwrap();
+        let rest = BinaryWire::constant(true).xor(&b).unwrap();
+        let lhs = a.clone().xor(&rest).unwrap();
+        let rhs = a.clone().xor(&c).unwrap();
+        builder
+            .derive(rest.xor(&c).unwrap().xor(&a).unwrap())
+            .unwrap();
+        builder.assign(a, Some([lhs, rhs])).unwrap();
+        builder.projection_boundary();
+        let circuit = builder.build();
+        let plan = circuit.projection.as_ref().unwrap();
+        assert_eq!(plan.blocks[0].gates[0].len(), 4);
+        let (slots, constant) = plan.project(|_| F::from_bits(2), |_| F::from_bits(4));
+        assert_eq!(constant.bits(), 4);
+        let actual: Vec<_> = slots.ordered().flatten().map(|x| x.bits()).collect();
+        assert_eq!(actual, [2 ^ 4 ^ 8, 4, 8, 2]);
+    }
+
+    #[test]
     fn swapped_sum_and_first_bit_preserve_both_factor_weights() {
         use crate::plonk::hinoki::BinaryWire;
         let mut builder = BinaryCircuit::builder();
