@@ -64,8 +64,8 @@ blake2b_simd.workspace = true
 blake3 = { workspace = true, optional = true }
 maybe-rayon.workspace = true
 # Low-memory device key: zstd frames, encoded on the host and decoded in pure Rust.
-ruzstd = { version = "0.8", default-features = false }
-zstd = "0.13"
+ruzstd = { version = "0.8", default-features = false, optional = true }
+zstd = { version = "0.13", optional = true }
 # Device-key serialization, for proving on a device without the circuit.
 serde = { version = "1", default-features = false, features = ["alloc", "derive", "rc"], optional = true }
 postcard = { version = "1.1", default-features = false, features = ["alloc"], optional = true }
@@ -114,9 +114,9 @@ unstable-verifier-fingerprint = []
 # Capture-only tooling for recording keygen layouts and rendering reproducible circuit fixtures.
 unstable-circuit-fixtures = []
 # Experimental sumcheck backend over Pallas with BitZ + BEEP openings.
-unstable-hinoki = ["dep:blake3", "dep:rand"]
+unstable-hinoki = ["dep:blake3", "dep:rand", "dep:ruzstd"]
 # Serialize a low-memory Hinoki key for a device prover.
-device-key = ["unstable-hinoki", "dep:serde", "dep:postcard", "pasta_curves/serde"]
+device-key = ["unstable-hinoki", "dep:zstd", "dep:serde", "dep:postcard", "pasta_curves/serde"]
 # Add flags for in-development features above this line.
 
 [lib]

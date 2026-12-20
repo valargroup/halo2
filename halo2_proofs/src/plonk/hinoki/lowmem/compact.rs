@@ -8,13 +8,15 @@
 
 use std::collections::HashMap;
 
-use crate::plonk::hinoki::circuit::binary_circuit::{
-    word_additions::Bit, Affine, BinaryCircuit, Scheduled, Wire,
-};
+use crate::plonk::hinoki::circuit::binary_circuit::word_additions::Bit;
+#[cfg(all(feature = "device-key", not(hinoki_device)))]
+use crate::plonk::hinoki::circuit::binary_circuit::{Affine, BinaryCircuit, Scheduled, Wire};
 
 /// Steps and wires per chunk. They bound the decoded chunk held during a
 /// walk, except that a single larger step forms its own chunk.
+#[cfg(all(feature = "device-key", not(hinoki_device)))]
 const CHUNK_STEPS: usize = 1024;
+#[cfg(all(feature = "device-key", not(hinoki_device)))]
 const CHUNK_WIRES: usize = 16 * 1024;
 /// Steps with more wires are coded by differences within the step, so the
 /// predictor holds at most this many wires per shape.
@@ -126,6 +128,7 @@ impl std::fmt::Debug for CompactBinary {
     }
 }
 
+#[cfg(all(feature = "device-key", not(hinoki_device)))]
 fn varint(out: &mut Vec<u8>, mut value: u64) {
     while value >= 0x80 {
         out.push(value as u8 | 0x80);
@@ -134,6 +137,7 @@ fn varint(out: &mut Vec<u8>, mut value: u64) {
     out.push(value as u8);
 }
 
+#[cfg(all(feature = "device-key", not(hinoki_device)))]
 fn zigzag(value: i64) -> u64 {
     ((value << 1) ^ (value >> 63)) as u64
 }
@@ -264,6 +268,7 @@ impl Predictor {
     }
 
     /// Encode the wires of `chunk` from `start`, the step just added to the chunk's wire list.
+    #[cfg(all(feature = "device-key", not(hinoki_device)))]
     fn encode(
         &mut self,
         out: &mut Vec<u8>,
@@ -338,7 +343,7 @@ impl Predictor {
     }
 }
 
-#[cfg(not(hinoki_device))]
+#[cfg(all(feature = "device-key", not(hinoki_device)))]
 #[derive(Default)]
 struct Encoder {
     chunks: Vec<Chunk>,
@@ -354,7 +359,7 @@ struct Encoder {
     start: (u32, u32, u32, u32),
 }
 
-#[cfg(not(hinoki_device))]
+#[cfg(all(feature = "device-key", not(hinoki_device)))]
 impl Encoder {
     fn flush(&mut self) {
         let mut frame = zstd::bulk::compress(&self.out, 19).expect("zstd compression");
@@ -481,7 +486,7 @@ impl Encoder {
 
 impl CompactBinary {
     /// Compress the schedule of `circuit`.
-    #[cfg(not(hinoki_device))]
+    #[cfg(all(feature = "device-key", not(hinoki_device)))]
     pub(in crate::plonk::hinoki) fn new(circuit: &BinaryCircuit) -> Self {
         let mut encoder = Encoder::default();
         let mut product_gates = Vec::new();

@@ -839,7 +839,7 @@ impl BinaryCircuit {
 
     /// Replace the evaluation schedule by its compressed form. Proving reads
     /// it through the compressed form; verifying needs the uncompacted circuit.
-    #[cfg(not(hinoki_device))]
+    #[cfg(all(feature = "device-key", not(hinoki_device)))]
     pub(crate) fn compact(&mut self) {
         let compact = crate::plonk::hinoki::lowmem::CompactBinary::new(self);
         self.gates = Vec::new();
@@ -856,6 +856,7 @@ impl BinaryCircuit {
     }
 
     /// Visit the evaluation schedule of `evaluate_recording_products` in order.
+    #[cfg(all(feature = "device-key", not(hinoki_device)))]
     pub(crate) fn walk_forward<'a>(&'a self, mut visit: impl FnMut(Scheduled<'a>)) {
         let mut additions = self.additions.iter().peekable();
         let mut steps = self.derivation_steps.iter().peekable();

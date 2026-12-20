@@ -202,7 +202,7 @@ impl std::fmt::Debug for DeviceKey {
     }
 }
 
-#[cfg(not(hinoki_device))]
+#[cfg(all(feature = "device-key", not(hinoki_device)))]
 impl HinokiKey {
     /// Convert a compiled key into its device form.
     pub fn into_device(self) -> DeviceKey {
@@ -274,7 +274,7 @@ impl DeviceKey {
         proof
     }
 
-    /// The key in the form [`DeviceKey::from_bytes`] reads, without the
+    /// The key in the form `DeviceKey::from_bytes` reads, without the
     /// transcript domain.
     #[cfg(feature = "device-key")]
     pub fn to_bytes(&self) -> Vec<u8> {
