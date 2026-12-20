@@ -3,6 +3,8 @@
 //! column sums. A shared masked GKR and BEEP opening authenticates the
 //! bridge, the prime fingerprints, and the binary hash constraints.
 
+mod heap;
+pub use heap::KeyHeap;
 mod keygen;
 mod proof_encoding;
 mod prover;

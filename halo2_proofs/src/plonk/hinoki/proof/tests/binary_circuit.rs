@@ -541,3 +541,20 @@ fn fp64_rejects_retired_opening_schedules() {
         );
     }
 }
+
+#[test]
+fn heap_measurement_reports_deltas_and_rejects_counter_growth() {
+    let mut readings = [100, 90, 55, 40, 5, 2].into_iter();
+    let heap = separated_word_key()
+        .measure_heap(|| readings.next().unwrap())
+        .unwrap();
+    assert_eq!(heap.projection, 10);
+    assert_eq!(heap.binary, 35);
+    assert_eq!(heap.placement, 15);
+    assert_eq!(heap.arithmetic, 35);
+    assert_eq!(heap.other, 3);
+    let mut increasing = 0..;
+    assert!(separated_word_key()
+        .measure_heap(|| increasing.next().unwrap())
+        .is_none());
+}
