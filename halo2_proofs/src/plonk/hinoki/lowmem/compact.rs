@@ -712,7 +712,7 @@ impl CompactBinary {
         }
     }
 
-    /// [`BinaryCircuit::evaluate_recording_products`] from the compressed schedule.
+    /// `BinaryCircuit::evaluate_recording_products` from the compressed schedule.
     pub(in crate::plonk::hinoki) fn evaluate_recording_products(
         &self,
         values: &[bool],
