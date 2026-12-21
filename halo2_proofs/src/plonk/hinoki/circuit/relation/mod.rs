@@ -315,6 +315,14 @@ struct SelectionWitness {
 #[derive(Clone, Copy)]
 pub(crate) struct Coefficient(usize);
 
+impl Coefficient {
+    // Reserve the first three indices for common public coefficients.
+    // Indexing by these tags keeps a term the same size as before.
+    fn special() -> [Fp; 3] {
+        [Fp::ZERO, Fp::ONE, -Fp::ONE]
+    }
+}
+
 pub(crate) struct Equation {
     pub(crate) constant: Coefficient,
     pub(crate) linear: Range<usize>,
@@ -615,6 +623,32 @@ impl Relation {
 
     pub(crate) fn coefficient(&self, index: Coefficient) -> Fp {
         self.coefficients[index.0]
+    }
+
+    pub(in crate::plonk::hinoki) fn scaled_coefficient(&self, index: Coefficient, value: Fp) -> Fp {
+        match index.0 {
+            0 => Fp::ZERO,
+            1 => value,
+            2 => -value,
+            _ => value * self.coefficient(index),
+        }
+    }
+
+    pub(in crate::plonk::hinoki) fn add_scaled_terms(
+        &self,
+        words: &mut [Fp],
+        range: &Range<usize>,
+        weight: Fp,
+    ) {
+        for &(slot, coefficient) in &self.terms[range.clone()] {
+            let word = &mut words[slot as usize];
+            match coefficient.0 {
+                0 => (),
+                1 => *word += weight,
+                2 => *word -= weight,
+                _ => *word += weight * self.coefficient(coefficient),
+            }
+        }
     }
 
     pub(crate) fn terms(
@@ -1084,6 +1118,13 @@ impl Compiler {
 
     fn intern_coefficient(&mut self, value: Fp) -> Coefficient {
         let coefficients = &mut self.relation.coefficients;
+        if coefficients.is_empty() {
+            for special in Coefficient::special() {
+                self.coefficient_indices
+                    .insert(special.to_repr(), Coefficient(coefficients.len()));
+                coefficients.push(special);
+            }
+        }
         *self
             .coefficient_indices
             .entry(value.to_repr())
