@@ -93,14 +93,15 @@ impl WordWeights<'_> {
         assert!(count <= low.len() * high.len());
         let mut result = Vec::with_capacity(count + extra);
         result.resize(count, F::ZERO);
-        result
-            .par_chunks_mut(low.len())
-            .zip(&high)
-            .for_each(|(out, &scale)| {
-                for (entry, &weight) in out.iter_mut().zip(&low) {
-                    *entry = map.at(0, &(weight * scale).to_bytes());
-                }
-            });
+        #[cfg(feature = "multicore")]
+        let chunks = result.par_chunks_mut(low.len());
+        #[cfg(not(feature = "multicore"))]
+        let chunks = result.chunks_mut(low.len());
+        chunks.zip(&high).for_each(|(out, &scale)| {
+            for (entry, &weight) in out.iter_mut().zip(&low) {
+                *entry = map.at(0, &(weight * scale).to_bytes());
+            }
+        });
         result
     }
 }
