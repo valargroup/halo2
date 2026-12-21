@@ -119,28 +119,14 @@ impl BinaryAddresses {
     }
 
     fn runs(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
-        let mut runs = self
-            .blocks
-            .iter()
-            .enumerate()
-            .flat_map(|(i, block)| {
-                let len = (self.len - i * ADDRESS_BLOCK).min(ADDRESS_BLOCK);
-                let mut next = block.starts;
-                block.runs(len).map(move |(lane, len)| {
-                    let start = next[lane];
-                    next[lane] += len as u32;
-                    (start as usize, len)
-                })
+        self.blocks.iter().enumerate().flat_map(|(i, block)| {
+            let len = (self.len - i * ADDRESS_BLOCK).min(ADDRESS_BLOCK);
+            let mut next = block.starts;
+            block.runs(len).map(move |(lane, len)| {
+                let start = next[lane];
+                next[lane] += len as u32;
+                (start as usize, len)
             })
-            .peekable();
-        // Address masks are stored in 64-bit words. A word boundary need not
-        // split an otherwise contiguous projection into separate tasks.
-        std::iter::from_fn(move || {
-            let (start, mut len) = runs.next()?;
-            while let Some((_, n)) = runs.next_if(|&(next, _)| next == start + len) {
-                len += n;
-            }
-            Some((start, len))
         })
     }
 
@@ -361,19 +347,6 @@ mod tests {
             let bits: [bool; 8] = std::array::from_fn(|i| value & (1 << i) != 0);
             assert_eq!(word_from_bits(&bits), u64::from(value));
         }
-    }
-
-    #[test]
-    fn address_runs_join_adjacent_words_and_stop_at_gaps() {
-        let mut regions = vec![BINARY_ONLY as u8; 2 * ADDRESS_BLOCK + 3];
-        regions.extend([WORD_ADDITION as u8; ADDRESS_BLOCK + 7]);
-        regions.extend([BINARY_ONLY as u8; 9]);
-        let map = BinaryAddresses::from_regions(&regions, 123, 1024);
-        assert_eq!(
-            map.runs().collect::<Vec<_>>(),
-            [(1024, 131), (123, 71), (1155, 9)]
-        );
-        assert_eq!(BinaryAddresses::from_regions(&[], 0, 0).runs().next(), None);
     }
 
     #[test]

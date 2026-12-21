@@ -362,24 +362,18 @@ impl SlotLayout<'_> {
     ) -> Gf {
         #[cfg(feature = "multicore")]
         if crate::multicore::current_num_threads() > 1 && slots.len() > rows.len() {
-            // Group short fragments to amortize scheduling. Multiplying each
-            // partial dot product by its column weight before summing lets
-            // different workers contribute to the same column independently.
-            const FRAGMENTS_PER_TASK: usize = 8;
+            // Fragments from one column may land on different workers.
+            // Apply the column weight to each partial sum before adding.
             let mut fragments = Vec::new();
             self.for_each_fragment(slots, rows, |column, coefficients, weights| {
                 fragments.push((column, coefficients, weights));
             });
             return fragments
-                .par_chunks(FRAGMENTS_PER_TASK)
-                .map(|chunk| {
-                    let mut total = ProductSum::default();
-                    for &(column, coefficients, weights) in chunk {
-                        let mut part = ProductSum::default();
-                        part.add_pairs(coefficients, weights);
-                        total.add(part.sum(), columns[column]);
-                    }
-                    total.sum()
+                .into_par_iter()
+                .map(|(column, coefficients, weights)| {
+                    let mut part = ProductSum::default();
+                    part.add_pairs(coefficients, weights);
+                    part.sum() * columns[column]
                 })
                 .reduce(|| Gf::ZERO, |a, b| a + b);
         }
@@ -1106,24 +1100,26 @@ mod tests {
         }
         let circuit = builder.build();
         let plan = circuit.projection.as_ref().unwrap();
-        let (slots, constant) = plan.project(|i| slots[i], |_| unreachable!());
-        assert_eq!(constant, Gf::ZERO);
-        let mut weights = BinaryWeights {
-            projection: BinaryProjection::Prepared {
-                slots,
-                inverse: Gf::ONE,
-            },
-            layout: SlotLayout {
-                start,
-                bindings: None,
-            },
-            scale: Gf::ONE,
+        let check = || {
+            let (slots, constant) = plan.project(|i| slots[i], |_| unreachable!());
+            assert_eq!(constant, Gf::ZERO);
+            let mut weights = BinaryWeights {
+                projection: BinaryProjection::Prepared {
+                    slots,
+                    inverse: Gf::ONE,
+                },
+                layout: SlotLayout {
+                    start,
+                    bindings: None,
+                },
+                scale: Gf::ONE,
+            };
+            let beta = Gf::from_bits(31);
+            weights.scale(beta);
+            assert_eq!(weights.evaluate(&rows, &columns), expected * beta);
         };
-        let beta = Gf::from_bits(31);
-        weights.scale(beta);
-        let check = || assert_eq!(weights.evaluate(&rows, &columns), expected * beta);
         check();
-        // Several fragments share a column but land in different tasks.
+        // Several independently evaluated fragments share a column.
         // The first slot starts three rows before a column boundary.
         #[cfg(feature = "multicore")]
         for workers in [1, 4, 8] {
