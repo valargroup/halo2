@@ -320,7 +320,9 @@ impl Plan {
             let range = from.gates..to.gates;
             for (i, (g, factors)) in c.gates_in(range.clone()).1.enumerate() {
                 let start = code.len();
-                code.push((1 + (g.output as usize - slots.start)) as u32);
+                let output = 1 + (g.output as usize - slots.start);
+                debug_assert!((1..PRODUCT as usize).contains(&output));
+                code.push(output as u32);
                 form(
                     &mut code,
                     &g.linear,
@@ -419,6 +421,561 @@ mod tests {
                 };
                 assert_eq!(eval(packed), eval(plain));
             }
+        }
+    }
+
+    // ---- Compiled shortcuts against a direct walk of the circuit ----
+
+    use crate::plonk::hinoki::{BinaryCircuitBuilder, BinaryWire};
+    use proptest::{
+        prelude::Rng,
+        test_runner::{RngAlgorithm, TestRng},
+    };
+
+    // Weight every gate, left factor and right factor (product weight times
+    // gate weight) straight from the circuit's own forms, then substitute
+    // the derived forms in reverse. No compiled instruction is read.
+    fn direct_walk(c: &BinaryCircuit, g: &[F], l: &[F]) -> (Vec<F>, F) {
+        fn spread(
+            c: &BinaryCircuit,
+            f: &Affine,
+            w: F,
+            slots: &mut [F],
+            derived: &mut [F],
+            constant: &mut F,
+        ) {
+            if f.constant() {
+                *constant += w;
+            }
+            for wire in c.wires(f) {
+                match wire {
+                    Wire::Witness(i) => slots[i as usize] += w,
+                    Wire::Derived(i) => derived[i as usize] += w,
+                }
+            }
+        }
+        let mut slots = vec![F::ZERO; c.bits];
+        let mut derived = vec![F::ZERO; c.derived.len()];
+        let mut constant = F::ZERO;
+        let mut p = 0;
+        for (i, (gate, factors)) in c.gates_with_products().enumerate() {
+            slots[gate.output as usize] += g[i];
+            spread(
+                c,
+                &gate.linear,
+                g[i],
+                &mut slots,
+                &mut derived,
+                &mut constant,
+            );
+            if let Some([left, right]) = factors {
+                spread(c, left, l[p], &mut slots, &mut derived, &mut constant);
+                spread(
+                    c,
+                    right,
+                    l[p] * g[i],
+                    &mut slots,
+                    &mut derived,
+                    &mut constant,
+                );
+                p += 1;
+            }
+        }
+        for (i, f) in c.derived.iter().enumerate().rev() {
+            let w = derived[i];
+            spread(c, f, w, &mut slots, &mut derived, &mut constant);
+        }
+        (slots, constant)
+    }
+
+    // How often each compiled shortcut occurs, read back from the
+    // instruction pages so that a generator change that stops reaching a
+    // shortcut fails the test instead of silently weakening it.
+    #[derive(Default, Debug)]
+    struct Shortcuts {
+        compact: usize,
+        left_sum: usize,
+        left_sum_reordered: usize,
+        first_bit: usize,
+        right_sum: usize,
+        merged: [usize; 4],
+        shortened: usize,
+        shortened_with_constant: usize,
+        definition_runs: usize,
+        run_writes_above: usize,
+        run_writes_below: usize,
+    }
+
+    impl Shortcuts {
+        fn add(&mut self, c: &BinaryCircuit, plan: &Plan) {
+            let gates: Vec<_> = c.gates_with_products().collect();
+            for (index, block) in plan.blocks.iter().enumerate() {
+                let base = 1 + block.slots.len();
+                let end = plan
+                    .blocks
+                    .get(index + 1)
+                    .map_or(c.gates.len(), |next| next.gate);
+                // A sum matched in the gate's own order begins with the
+                // left factor's terms. The reordered match starts at its
+                // second term, so the prefixes differ.
+                let in_order = |gate: usize, sum: u32| {
+                    let left = &gates[gate].1.expect("a shared sum is a product")[0];
+                    let def = &c.derived[block.derived.start + sum as usize - base];
+                    let n = c.wires(left).len();
+                    c.wires(def).take(n).eq(c.wires(left))
+                };
+                let (mut direct, mut reordered) = (0, 0);
+                let mut left_sum = |in_order: bool| {
+                    if in_order {
+                        direct += 1;
+                    } else {
+                        reordered += 1;
+                    }
+                };
+                let mut merged = [0; 4];
+                let mut singles = [0; 3];
+                let mut i = block.gate;
+                for page in block.gates.iter() {
+                    let mut code = &page[..];
+                    while !code.is_empty() {
+                        if code[0] == PRODUCT {
+                            let (count, kind, sum) = (code[1], code[2], code[5]);
+                            if kind == LEFT_SUM || kind == LEFT_FEEDBACK {
+                                for k in 0..count {
+                                    left_sum(in_order(i + k as usize, sum + k));
+                                }
+                            }
+                            merged[kind as usize] += 1;
+                            i += count as usize;
+                            code = &code[6..];
+                        } else if code[0] & PRODUCT != 0 {
+                            let [_, a, sum, carry] = code[..4] else {
+                                unreachable!()
+                            };
+                            if a & PRODUCT == 0 {
+                                singles[0] += 1;
+                            } else if sum & PRODUCT != 0 {
+                                singles[1] += 1;
+                            } else if carry == u32::MAX {
+                                singles[2] += 1;
+                            } else {
+                                left_sum(in_order(i, sum));
+                            }
+                            i += 1;
+                            code = &code[4..];
+                        } else {
+                            code = &code[1..];
+                            let mut forms = 1;
+                            while forms > 0 {
+                                let header = code[0];
+                                forms += if header & PRODUCT != 0 { 1 } else { -1 };
+                                code = &code[1 + (header & !PRODUCT) as usize..];
+                            }
+                            i += 1;
+                        }
+                    }
+                }
+                assert_eq!(i, end, "every gate decoded");
+                for (total, n) in self.merged.iter_mut().zip(merged) {
+                    *total += n;
+                }
+                self.compact += singles[0];
+                self.right_sum += singles[1];
+                self.first_bit += singles[2];
+                self.left_sum += direct;
+                self.left_sum_reordered += reordered;
+                let mut j = base + block.derived.len();
+                for page in block.definitions.iter() {
+                    let mut code = &page[..];
+                    while !code.is_empty() {
+                        let header = code[0];
+                        if header & RUN != 0 {
+                            let count = code[1] as usize;
+                            let ends = &code[2..2 + (header & !RUN) as usize];
+                            self.definition_runs += 1;
+                            for &last in ends {
+                                if (last as usize) < j {
+                                    self.run_writes_below += 1;
+                                } else {
+                                    self.run_writes_above += 1;
+                                }
+                            }
+                            j -= count;
+                            code = &code[2 + ends.len()..];
+                        } else {
+                            j -= 1;
+                            let def = &c.derived[block.derived.start + j - base];
+                            let len = header as usize;
+                            if len < c.wires(def).len() + usize::from(def.constant()) {
+                                self.shortened += 1;
+                                if code[1] == 0 {
+                                    self.shortened_with_constant += 1;
+                                }
+                            }
+                            code = &code[1 + len..];
+                        }
+                    }
+                }
+                assert_eq!(j, base, "every definition decoded");
+            }
+        }
+    }
+
+    // Seeded circuits made of the shapes the compiler shortens: adders whose
+    // carry enters the sum on either side, wide XORs sharing an interior,
+    // definition columns shifted by a fixed distance, carry chains whose
+    // outputs are not adjacent, and first bits whose right factor is a
+    // different wire. A fraction of each shape is perturbed into a near miss.
+    fn shortcut_circuit(seed: u32) -> (BinaryCircuit, TestRng) {
+        let mut bytes = [0x5a; 32];
+        bytes[..4].copy_from_slice(&seed.to_le_bytes());
+        let mut rng = TestRng::from_seed(RngAlgorithm::ChaCha, &bytes);
+        let mut b = BinaryCircuitBuilder::new();
+        let mut pool: Vec<BinaryWire> = (0..rng.random_range(6..=20))
+            .map(|_| b.input().unwrap())
+            .collect();
+        let mut derived: Vec<BinaryWire> = Vec::new();
+        let near = [0.0, 0.05, 0.2, 0.5][(seed % 4) as usize];
+        let xor_all = |ws: &[BinaryWire], k: bool| {
+            ws.iter()
+                .fold(BinaryWire::constant(k), |acc, w| acc.xor(w).unwrap())
+        };
+        let perturb =
+            |rng: &mut TestRng, ts: &mut Vec<BinaryWire>, k: &mut bool, pool: &[BinaryWire]| {
+                if !rng.random_bool(near) {
+                    return;
+                }
+                match rng.random_range(0..5) {
+                    0 => *k = !*k,
+                    1 if ts.len() > 1 => {
+                        let i = rng.random_range(0..ts.len());
+                        ts.remove(i);
+                    }
+                    2 => ts.push(pool[rng.random_range(0..pool.len())].clone()),
+                    3 if ts.len() > 1 => {
+                        let i = rng.random_range(0..ts.len());
+                        let j = rng.random_range(0..ts.len());
+                        ts.swap(i, j);
+                    }
+                    _ => {
+                        let n = ts.len();
+                        ts.rotate_left(rng.random_range(0..n.max(1)));
+                    }
+                }
+            };
+        let cut = |rng: &mut TestRng, b: &mut BinaryCircuitBuilder| {
+            if rng.random_bool(0.02) {
+                b.projection_boundary();
+            }
+        };
+        if rng.random_bool(0.7) {
+            b.projection_boundary();
+        }
+        for _ in 0..rng.random_range(1..=6) {
+            match rng.random_range(0..9) {
+                // Adders with the sum x + y + k + c defined in gate order
+                // or rotated. Omitting the extra terms gives a majority gate.
+                t @ (0 | 3) => {
+                    let w = rng.random_range(1..=90);
+                    let xs: Vec<_> = (0..w).map(|_| b.input().unwrap()).collect();
+                    let ys: Vec<_> = (0..w).map(|_| b.input().unwrap()).collect();
+                    let ks: Vec<_> = if t == 3 {
+                        vec![]
+                    } else {
+                        (0..rng.random_range(0..3))
+                            .map(|_| pool[rng.random_range(0..pool.len())].clone())
+                            .collect()
+                    };
+                    let kconst = t == 0 && rng.random_bool(0.5);
+                    let mut carry = rng
+                        .random_bool(0.5)
+                        .then(|| pool[rng.random_range(0..pool.len())].clone());
+                    let rotated = rng.random_bool(0.5);
+                    for i in 0..w {
+                        let mut lt = vec![xs[i].clone(), ys[i].clone()];
+                        lt.extend(ks.iter().cloned());
+                        let left = xor_all(&lt, kconst);
+                        let right = match &carry {
+                            Some(c) => xs[i].clone().xor(c).unwrap(),
+                            None => xs[i].clone(),
+                        };
+                        let mut st: Vec<_> = if rotated {
+                            lt[1..].to_vec()
+                        } else {
+                            lt.clone()
+                        };
+                        st.extend(carry.iter().cloned());
+                        if rotated {
+                            st.push(xs[i].clone());
+                        }
+                        let mut sk = kconst;
+                        perturb(&mut rng, &mut st, &mut sk, &pool);
+                        let before = rng.random_bool(0.5);
+                        if before {
+                            derived.push(b.derive(xor_all(&st, sk)).unwrap());
+                        }
+                        let out = b.assign(xs[i].clone(), Some([left, right])).unwrap();
+                        if !before {
+                            derived.push(b.derive(xor_all(&st, sk)).unwrap());
+                        }
+                        carry = Some(out.clone());
+                        pool.push(out);
+                        cut(&mut rng, &mut b);
+                    }
+                }
+                // Carry chains whose linear term is the previous output, with
+                // the shared sum in either factor.
+                t @ (1 | 2) => {
+                    let w = rng.random_range(1..=90);
+                    let cs: Vec<_> = (0..w).map(|_| b.input().unwrap()).collect();
+                    let ys: Vec<_> = (0..w).map(|_| b.input().unwrap()).collect();
+                    let ks: Vec<_> = (0..rng.random_range(0..3))
+                        .map(|_| pool[rng.random_range(0..pool.len())].clone())
+                        .collect();
+                    let kconst = rng.random_bool(0.5);
+                    let mut a = pool[rng.random_range(0..pool.len())].clone();
+                    for i in 0..w {
+                        let mut rest = vec![ys[i].clone()];
+                        rest.extend(ks.iter().cloned());
+                        let (left, right, mut st) = if t == 1 {
+                            let mut rt = vec![a.clone()];
+                            rt.extend(rest.iter().cloned());
+                            let mut st = vec![cs[i].clone()];
+                            st.extend(rest.iter().cloned());
+                            st.push(a.clone());
+                            (a.clone().xor(&cs[i]).unwrap(), xor_all(&rt, kconst), st)
+                        } else {
+                            let mut lt = vec![a.clone()];
+                            lt.extend(rest.iter().cloned());
+                            let mut st = lt.clone();
+                            st.push(cs[i].clone());
+                            (xor_all(&lt, kconst), a.clone().xor(&cs[i]).unwrap(), st)
+                        };
+                        let mut sk = kconst;
+                        perturb(&mut rng, &mut st, &mut sk, &pool);
+                        let before = rng.random_bool(0.5);
+                        if before {
+                            derived.push(b.derive(xor_all(&st, sk)).unwrap());
+                        }
+                        let out = b.assign(a.clone(), Some([left, right])).unwrap();
+                        if !before {
+                            derived.push(b.derive(xor_all(&st, sk)).unwrap());
+                        }
+                        a = out.clone();
+                        pool.push(out);
+                        cut(&mut rng, &mut b);
+                    }
+                }
+                // Wide XORs sharing an interior with an earlier definition.
+                4 => {
+                    for _ in 0..rng.random_range(1..=40) {
+                        let src: Vec<BinaryWire> = pool.iter().chain(&derived).cloned().collect();
+                        let pick = |rng: &mut TestRng| src[rng.random_range(0..src.len())].clone();
+                        let m: Vec<_> = (0..rng.random_range(2..=8))
+                            .map(|_| pick(&mut rng))
+                            .collect();
+                        let mut ot = vec![pick(&mut rng)];
+                        ot.extend(m.iter().cloned());
+                        ot.push(pick(&mut rng));
+                        let ok = rng.random_bool(0.5);
+                        derived.push(b.derive(xor_all(&ot, ok)).unwrap());
+                        for _ in 0..rng.random_range(1..=3) {
+                            let f1 = match rng.random_range(0..3) {
+                                0 => ot[0].clone(),
+                                1 => ot[ot.len() - 1].clone(),
+                                _ => pick(&mut rng),
+                            };
+                            let mut nt = vec![f1];
+                            nt.extend(m.iter().cloned());
+                            for _ in 0..rng.random_range(1..=4) {
+                                nt.push(if rng.random_bool(0.2) {
+                                    ot[ot.len() - 1].clone()
+                                } else {
+                                    pick(&mut rng)
+                                });
+                            }
+                            let mut nk = rng.random_bool(0.5);
+                            perturb(&mut rng, &mut nt, &mut nk, &src);
+                            derived.push(b.derive(xor_all(&nt, nk)).unwrap());
+                        }
+                        cut(&mut rng, &mut b);
+                    }
+                }
+                // Shifted definition columns: fresh inputs, imports from the
+                // previous block, a fixed wire, or this run's own earlier
+                // definitions a fixed distance back.
+                5 => {
+                    let k = rng.random_range(1..=80);
+                    let mut cols: Vec<Option<Vec<BinaryWire>>> = Vec::new();
+                    let mut imported = false;
+                    for _ in 0..rng.random_range(1..=6) {
+                        cols.push(match rng.random_range(0..4) {
+                            0 => Some((0..k).map(|_| b.input().unwrap()).collect()),
+                            1 => {
+                                imported = true;
+                                Some((0..k).map(|_| b.input().unwrap()).collect())
+                            }
+                            2 => Some(vec![pool[rng.random_range(0..pool.len())].clone(); k]),
+                            _ => None,
+                        });
+                    }
+                    if imported || rng.random_bool(0.3) {
+                        b.projection_boundary();
+                    }
+                    let shift = rng.random_range(1..=6);
+                    let mut run: Vec<BinaryWire> = Vec::new();
+                    for i in 0..k {
+                        let mut ts: Vec<_> = cols
+                            .iter()
+                            .map(|col| match col {
+                                Some(col) => col[i].clone(),
+                                None if i >= shift => run[i - shift].clone(),
+                                None => pool[i % pool.len()].clone(),
+                            })
+                            .collect();
+                        let mut kk = false;
+                        perturb(&mut rng, &mut ts, &mut kk, &pool);
+                        let d = b.derive(xor_all(&ts, kk)).unwrap();
+                        run.push(d.clone());
+                        derived.push(d);
+                    }
+                }
+                // An adder whose carry input is a fresh bit allocated before
+                // each gate, so consecutive outputs are two slots apart and
+                // must not merge into one run.
+                7 => {
+                    let w = rng.random_range(2..=40);
+                    let xs: Vec<_> = (0..w).map(|_| b.input().unwrap()).collect();
+                    let ys: Vec<_> = (0..w).map(|_| b.input().unwrap()).collect();
+                    let k0 = pool[rng.random_range(0..pool.len())].clone();
+                    for i in 0..w {
+                        let c = b.input().unwrap();
+                        let terms = [xs[i].clone(), ys[i].clone(), k0.clone()];
+                        let mut sum = terms.to_vec();
+                        sum.push(c.clone());
+                        derived.push(b.derive(xor_all(&sum, true)).unwrap());
+                        let right = xs[i].clone().xor(&c).unwrap();
+                        let out = b
+                            .assign(xs[i].clone(), Some([xor_all(&terms, true), right]))
+                            .unwrap();
+                        pool.push(out);
+                    }
+                }
+                // First bits: a sum in the left factor and a single right
+                // factor that is the linear term or a different wire.
+                8 => {
+                    for _ in 0..rng.random_range(1..=20) {
+                        let src: Vec<BinaryWire> = pool.iter().chain(&derived).cloned().collect();
+                        let pick = |rng: &mut TestRng| src[rng.random_range(0..src.len())].clone();
+                        let a = pick(&mut rng);
+                        let lt: Vec<_> = (0..rng.random_range(2..=5))
+                            .map(|_| pick(&mut rng))
+                            .collect();
+                        let kk = rng.random_bool(0.5);
+                        derived.push(b.derive(xor_all(&lt, kk)).unwrap());
+                        let x = if rng.random_bool(0.5) {
+                            a.clone()
+                        } else {
+                            pick(&mut rng)
+                        };
+                        pool.push(b.assign(a, Some([xor_all(&lt, kk), x])).unwrap());
+                    }
+                }
+                // Unstructured gates.
+                _ => {
+                    for _ in 0..rng.random_range(1..=60) {
+                        let src: Vec<BinaryWire> = pool.iter().chain(&derived).cloned().collect();
+                        let pick = |rng: &mut TestRng| src[rng.random_range(0..src.len())].clone();
+                        let a = pick(&mut rng);
+                        let form = |rng: &mut TestRng| {
+                            let ws: Vec<_> =
+                                (0..rng.random_range(1..=4)).map(|_| pick(rng)).collect();
+                            xor_all(&ws, rng.random_bool(0.3))
+                        };
+                        let (l, r) = (form(&mut rng), form(&mut rng));
+                        let factors = rng.random_bool(0.8).then_some([l, r]);
+                        pool.push(b.assign(a, factors).unwrap());
+                        cut(&mut rng, &mut b);
+                    }
+                }
+            }
+            if rng.random_bool(0.3) {
+                b.projection_boundary();
+            }
+        }
+        // Give every derived wire weight, so a wrong encoding is visible.
+        if rng.random_bool(0.5) {
+            b.projection_boundary();
+        }
+        for d in &derived {
+            b.assign(d.clone(), None).unwrap();
+        }
+        b.projection_boundary();
+        (b.build(), rng)
+    }
+
+    #[test]
+    fn compiled_shortcuts_match_a_direct_walk_on_seeded_circuits() {
+        let mut seen = Shortcuts::default();
+        for seed in 0..256 {
+            let (c, mut rng) = shortcut_circuit(seed);
+            let plan = c.projection.as_ref().expect("seeded circuits compile");
+            seen.add(&c, plan);
+            let mut table = |n| {
+                (0..n)
+                    .map(|_| F::from_bits(rng.random()))
+                    .collect::<Vec<_>>()
+            };
+            let g = table(c.gates.len());
+            let l = table(c.products.len());
+            let (expected, constant) = direct_walk(&c, &g, &l);
+            let (slots, projected) = plan.project(|i| g[i], |i| l[i]);
+            assert_eq!(projected, constant, "constant, seed {seed}");
+            let actual: Vec<F> = slots.ordered().flatten().copied().collect();
+            assert_eq!(actual.len(), expected.len(), "seed {seed}");
+            if let Some(i) = (0..actual.len()).find(|&i| actual[i] != expected[i]) {
+                panic!("slot {i} differs, seed {seed}");
+            }
+        }
+        let Shortcuts {
+            compact,
+            left_sum,
+            left_sum_reordered,
+            first_bit,
+            right_sum,
+            merged,
+            shortened,
+            shortened_with_constant,
+            definition_runs,
+            run_writes_above,
+            run_writes_below,
+        } = &seen;
+        for (name, count) in [
+            ("compact gate", compact),
+            ("sum on the left", left_sum),
+            ("reordered sum on the left", left_sum_reordered),
+            ("first bit", first_bit),
+            ("sum on the right", right_sum),
+            ("merged left-sum carries", &merged[LEFT_SUM as usize]),
+            (
+                "merged left-feedback carries",
+                &merged[LEFT_FEEDBACK as usize],
+            ),
+            (
+                "merged right-feedback carries",
+                &merged[RIGHT_FEEDBACK as usize],
+            ),
+            ("merged compact carries", &merged[COMPACT_FEEDBACK as usize]),
+            ("shortened definition", shortened),
+            (
+                "shortened definition with a constant",
+                shortened_with_constant,
+            ),
+            ("definition run", definition_runs),
+            ("run writing above itself", run_writes_above),
+            ("run writing below itself", run_writes_below),
+        ] {
+            assert!(*count > 0, "no {name} compiled: {seen:?}");
         }
     }
 }

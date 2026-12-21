@@ -59,8 +59,14 @@ struct Block {
     definitions: Vec<Arc<[u32]>>,
 }
 
+// Register zero holds the constant. Gate outputs are in 1..PRODUCT, so
+// the first word of a gate instruction distinguishes three encodings:
+//   output           ordinary gate (PRODUCT on the linear length marks a product)
+//   PRODUCT | output single compact gate (four words)
+//   PRODUCT          carry run (six words)
 const PRODUCT: u32 = 1 << 31;
-// The high bit is free on definition lengths, which never mark a product.
+// Definition pages contain only XORs. The same high bit on a definition
+// length marks a run of shifted definitions instead of a product.
 const RUN: u32 = 1 << 31;
 
 // Each run stores the output, two other registers and which input
