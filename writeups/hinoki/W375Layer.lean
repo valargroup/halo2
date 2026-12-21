@@ -49,7 +49,9 @@
   separate obligation. A sufficient composition interface would give a
   simulator for the remaining view from public information and the layer
   messages, including a consistent prefix, commitment and opening. Nothing
-  here supplies that simulator.
+  here supplies that simulator. W375Joint.lean proves a conditional
+  composition theorem for adaptive linear disclosures and lists the
+  remaining hypotheses on the surrounding protocol.
 
   Source correspondence in halo2_proofs/src/plonk/hinoki
     proof/reductions/binary_sumcheck.rs
