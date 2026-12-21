@@ -397,6 +397,9 @@ impl BinaryCircuit {
             .projection
             .as_ref()
             .is_some_and(|plan| plan.is_aligned());
+        if self.requires_alignment() && self.levels.len() > 2 {
+            return Err("aligned projection does not support nested temporary products");
+        }
         if self.requires_alignment() && !aligned {
             return Err(NO_ALIGNED_GROUP);
         }
@@ -894,7 +897,11 @@ impl BinaryCircuitBuilder {
     ///
     /// Computes `linear XOR (a AND b)` without committing the resulting bit.
     /// Consume it in a subsequent gate. Use [`Self::assign`] before binding it.
-    /// This opts the circuit into an experimental proof format.
+    /// This opts the circuit into an experimental proof format. Verification
+    /// visits every gate unless depth-one products form aligned groups.
+    /// Nested products always use the dense verifier. Requiring alignment
+    /// rejects them at key generation. Use [`Self::try_build`] to check that
+    /// a gate follows the last temporary.
     pub fn transient(
         &mut self,
         linear: BinaryWire,
@@ -1033,13 +1040,33 @@ impl BinaryCircuitBuilder {
             .push(projection::Boundary::at(&self.circuit));
     }
 
-    /// Finish construction. All stored indices have already been checked.
+    /// Finish construction.
+    ///
+    /// # Panics
+    /// Panics if a temporary product has no following gate. For a fallible
+    /// builder use [`Self::try_build`].
     pub fn build(self) -> BinaryCircuit {
+        self.try_build().expect("invalid binary circuit")
+    }
+
+    /// Finish construction, returning an error if the final temporary has
+    /// no following gate to schedule its evaluation.
+    pub fn try_build(self) -> Result<BinaryCircuit, &'static str> {
         let mut circuit = self.circuit;
+        if let Some(&(last, _)) = circuit.hidden.last() {
+            if circuit
+                .derivation_steps
+                .last()
+                .is_none_or(|&(_, through)| through < last)
+            {
+                return Err("temporary product requires a subsequent gate");
+            }
+        }
         circuit.alignment = self.alignment;
         drop(self.shared_forms);
-        circuit.projected_constants = circuit.project_constants();
-        if !circuit.hidden.is_empty() {
+        if circuit.hidden.is_empty() {
+            circuit.projected_constants = circuit.project_constants();
+        } else {
             let mut depths = Vec::<usize>::with_capacity(circuit.derived.len());
             let mut next = 0usize;
             let mut levels = vec![(Vec::new(), Vec::new())];
@@ -1109,7 +1136,7 @@ impl BinaryCircuitBuilder {
         circuit.inputs.shrink_to_fit();
         circuit.bindings.shrink_to_fit();
         circuit.additions.shrink_to_fit();
-        circuit
+        Ok(circuit)
     }
 }
 

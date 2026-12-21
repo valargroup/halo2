@@ -293,7 +293,7 @@ impl Plan {
                 let (gs, gl) = gates.split(p.width);
                 let (ls, ll) = products.split(p.width);
                 let (hs, hl) = if b.hidden_len > 0 {
-                    let (lo, hi, _, _) = hidden.unwrap();
+                    let (lo, hi, _, _) = hidden?;
                     Table(lo, hi).split(p.width)
                 } else {
                     (vec![F::ZERO; p.width], vec![])
@@ -321,7 +321,7 @@ impl Plan {
                 if b.hidden_len == 0 {
                     b.propagate(&mut work);
                 } else {
-                    let (_, hi, left, right) = hidden.unwrap();
+                    let (_, hi, left, right) = hidden?;
                     b.layer_propagate(&mut work, |k, w| {
                         let q = Table(&hl, hi).at(p.hidden / p.width + k);
                         let [x, y, z, ..] = w.0;
@@ -336,12 +336,12 @@ impl Plan {
                 }
                 work.copy_within(b.imports_start().., 1 + b.slots.len());
                 work.truncate(1 + b.slots.len() + b.imports.len());
-                Template {
+                Some(Template {
                     components: work,
                     scales,
-                }
+                })
             })
-            .collect();
+            .collect::<Option<_>>()?;
 
         let prefix = order.map_or(0, |o| o.prefix);
         let bits = self.blocks.last()?.slots.end - prefix;
