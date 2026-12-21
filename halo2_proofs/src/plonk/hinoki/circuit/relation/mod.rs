@@ -1378,6 +1378,42 @@ mod tests {
     }
 
     #[test]
+    fn coefficient_shortcuts_match_field_multiplication() {
+        let mut compiler = Compiler {
+            relation: Relation::compile(&binary_data(false), None).unwrap(),
+            widths: Vec::new(),
+            sources: Vec::new(),
+            views: BTreeMap::new(),
+            materialized: BTreeMap::new(),
+            coefficient_indices: HashMap::new(),
+            packed_public: Vec::new(),
+        };
+        // Encounter an ordinary coefficient before any of the reserved values.
+        let coefficients = [Fp::from(7), Fp::ZERO, Fp::ONE, -Fp::ONE, -Fp::from(13)];
+        let terms = compiler.store_terms(
+            coefficients
+                .into_iter()
+                .enumerate()
+                .map(|(slot, coefficient)| (slot as Var, coefficient))
+                .collect(),
+        );
+        let relation = &compiler.relation;
+        for weight in [Fp::ZERO, Fp::ONE, -Fp::from(11)] {
+            for &(slot, index) in &relation.terms[terms.clone()] {
+                assert_eq!(
+                    relation.scaled_coefficient(index, weight),
+                    weight * coefficients[slot as usize]
+                );
+            }
+
+            let initial = Fp::from(3);
+            let mut words = coefficients.map(|_| initial);
+            relation.add_scaled_terms(&mut words, &terms, weight);
+            assert_eq!(words, coefficients.map(|c| initial + weight * c));
+        }
+    }
+
+    #[test]
     fn elimination_preserves_offsets_and_products() {
         use crate::plonk::Expression;
 
