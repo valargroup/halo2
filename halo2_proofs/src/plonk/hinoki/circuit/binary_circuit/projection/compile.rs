@@ -1,7 +1,9 @@
 //! Translate the checked circuit into shared pages of block-local instructions.
 
 use super::super::{Affine, BinaryCircuit, Wire};
-use super::{Block, Boundary, Plan, PRODUCT};
+use super::{
+    Block, Boundary, Plan, COMPACT_FEEDBACK, LEFT_FEEDBACK, LEFT_SUM, PRODUCT, RIGHT_FEEDBACK, RUN,
+};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -38,7 +40,7 @@ fn compact(gate: &[u32]) -> Option<[u32; 4]> {
     let &[out, header, a, 2, x, y, 2, u, v] = gate else {
         return None;
     };
-    if header != PRODUCT | 1 {
+    if header != PRODUCT | 1 || a & PRODUCT != 0 {
         return None;
     }
     let other = |x, y| {
@@ -51,6 +53,180 @@ fn compact(gate: &[u32]) -> Option<[u32; 4]> {
         }
     };
     Some([out | PRODUCT, a, other(x, y)?, other(u, v)?])
+}
+
+// A carry gate often shares a long XOR with a sum in the same block.
+// For y = a + left * (a+c) and s = left+c, use left = s+c.
+// The sum may instead be on the right. Keep the order of the factors
+// because their weights differ. Always match the entire XOR, constants
+// included. The two high bits mark a shared sum and its side.
+fn shared_sum(
+    gate: &[u32],
+    sums: &HashMap<&[u32], u32>,
+    lookup: &mut Vec<u32>,
+) -> Option<[u32; 4]> {
+    let &[out, header, a, len, ref rest @ ..] = gate else {
+        return None;
+    };
+    if header != PRODUCT | 1 || a & PRODUCT != 0 {
+        return None;
+    }
+    let (left, right) = rest.split_at(len as usize);
+    lookup.clear();
+    let (terms, side, carry) = match (left, right) {
+        (_, &[2, first, c]) if first == a && c != u32::MAX => {
+            lookup.extend_from_slice(left);
+            lookup.push(c);
+            // A sum built as rest + c + a also represents (a + rest) + c.
+            // Try the original order first and keep a leading constant fixed.
+            if let Some(&sum) = sums.get(lookup.as_slice()) {
+                return (sum & PRODUCT == 0).then_some([out | PRODUCT, a | PRODUCT, sum, c]);
+            }
+            let start = usize::from(left.first() == Some(&0));
+            if left.get(start) != Some(&a) {
+                return None;
+            }
+            lookup[start..].rotate_left(1);
+            (lookup.as_slice(), 0, c)
+        }
+        // The first bit has no incoming carry.
+        (_, &[1, first]) if first == a => (left, 0, u32::MAX),
+        (&[first, c], &[_, ref rhs @ ..]) if first == a && c != u32::MAX => {
+            // The right factor is a + rest. Its sum was defined as
+            // c + rest + a, with the optional constant stored first.
+            let start = usize::from(rhs.first() == Some(&0));
+            if rhs.get(start) != Some(&a) {
+                return None;
+            }
+            lookup.extend_from_slice(&rhs[..start]);
+            lookup.push(c);
+            lookup.extend_from_slice(&rhs[start + 1..]);
+            lookup.push(a);
+            (lookup.as_slice(), PRODUCT, c)
+        }
+        _ => return None,
+    };
+    let sum = *sums.get(terms)?;
+    (sum & PRODUCT == 0).then_some([out | PRODUCT, a | PRODUCT, sum | side, carry])
+}
+
+// Reuse a previous definition whose interior matches the current XOR.
+// If old = a + shared + b, the same shared terms can be read as old+a+b.
+// Retain both endpoints. Equal constant bits cancel each other.
+fn shorten(
+    code: &mut Vec<u32>,
+    form: &[u32],
+    register: u32,
+    shared: &HashMap<&[u32], (u32, &[u32])>,
+) {
+    if form.len() >= 7 {
+        let start = 1 + usize::from(form[0] == 0);
+        for tail in [2, 1, 3, 4] {
+            let end = form.len() - tail;
+            let Some(&(old, previous)) = shared.get(&form[start..end]) else {
+                continue;
+            };
+            let head = 1 + usize::from(previous[0] == 0);
+            let constant = start != head;
+            let len = 4 + tail + usize::from(constant);
+            if old >= register || len >= form.len() {
+                continue;
+            }
+            code.push(len as u32);
+            if constant {
+                code.push(0);
+            }
+            code.push(form[start - 1]);
+            code.push(old);
+            code.push(previous[head - 1]);
+            code.push(previous[previous.len() - 1]);
+            code.extend_from_slice(&form[end..]);
+            return;
+        }
+    }
+    code.push(form.len() as u32);
+    code.extend_from_slice(form);
+}
+
+// Consecutive definitions often target the same columns, each shifted
+// down by one register. Transpose the run only if none of those writes
+// can change another source in the run. Destinations can overlap.
+pub(super) fn encode_runs(mut page: &[u32], mut end: usize, code: &mut Vec<u32>) {
+    while !page.is_empty() {
+        let width = page[0] as usize;
+        let stride = 1 + width;
+        let first = &page[1..stride];
+        let mut count = 1;
+        for row in page[stride..].chunks_exact(stride) {
+            if row[0] != page[0]
+                || !first.iter().zip(&row[1..]).all(|(&high, &low)| {
+                    high.checked_sub(count as u32) == Some(low)
+                        && ((high as usize) < end - count - 1 || low as usize >= end)
+                })
+            {
+                break;
+            }
+            count += 1;
+        }
+        let (run, rest) = page.split_at(count * stride);
+        if count >= 4 && width != 0 {
+            code.extend([RUN | width as u32, count as u32]);
+            code.extend_from_slice(first);
+        } else {
+            code.extend_from_slice(run);
+        }
+        end -= count;
+        page = rest;
+    }
+}
+
+// Preserve all four words of each compact gate implicitly. The output
+// advances by one, and the feedback register is always output minus one.
+fn run_step([out, a, sum, c]: [u32; 4]) -> Option<[u32; 4]> {
+    let out = out & !PRODUCT;
+    let prev = out - 1;
+    if a & PRODUCT == 0 {
+        return (c == prev).then_some([COMPACT_FEEDBACK, out, a, sum]);
+    }
+    let a = a & !PRODUCT;
+    if c == prev && sum & PRODUCT == 0 {
+        return Some([LEFT_SUM, out, a, sum]);
+    }
+    if a != prev || c == u32::MAX {
+        return None;
+    }
+    let kind = if sum & PRODUCT == 0 {
+        LEFT_FEEDBACK
+    } else {
+        RIGHT_FEEDBACK
+    };
+    Some([kind, out, c, sum & !PRODUCT])
+}
+
+fn append_short(code: &mut Vec<u32>, previous: Option<usize>, short: [u32; 4]) -> Option<usize> {
+    let Some([kind, out, x, s]) = run_step(short) else {
+        code.extend(short);
+        return None;
+    };
+    if let Some(start) = previous {
+        let (count, [k, first, a, b]) = match code[start..] {
+            [PRODUCT, n, k, y, a, b] => (n, [k, y, a, b]),
+            [y, a, b, c] => (1, run_step([y, a, b, c]).unwrap()),
+            _ => unreachable!("previous carry ends at the next instruction"),
+        };
+        if k == kind
+            && first + count == out
+            && a.checked_add(count) == Some(x)
+            && b.checked_add(count) == Some(s)
+        {
+            code.truncate(start);
+            code.extend([PRODUCT, count + 1, kind, first, a, b]);
+            return Some(start);
+        }
+    }
+    let start = code.len();
+    code.extend(short);
+    Some(start)
 }
 
 impl Plan {
@@ -115,8 +291,32 @@ impl Plan {
                 Some(())
             };
 
+            // Assign local register numbers once. The two lookup tables borrow
+            // the original definitions only while compiling this block.
+            let mut raw = Vec::new();
+            let mut ranges = Vec::with_capacity(derived.len());
+            for f in &c.derived[derived.clone()] {
+                let start = raw.len();
+                form(&mut raw, f, 0)?;
+                ranges.push(start + 1..raw.len());
+            }
+            let mut sums = HashMap::new();
+            let mut shared = HashMap::new();
+            for (i, range) in ranges.iter().enumerate() {
+                let terms = &raw[range.clone()];
+                let register = u32::try_from(base + i).ok()?;
+                sums.insert(terms, register);
+                if terms.len() >= 5 {
+                    let start = 1 + usize::from(terms[0] == 0);
+                    shared
+                        .entry(&terms[start..terms.len() - 1])
+                        .or_insert((register, terms));
+                }
+            }
+            let mut lookup = Vec::new();
             let mut code = Vec::new();
             let mut gates = Vec::new();
+            let mut previous = None;
             let range = from.gates..to.gates;
             for (i, (g, factors)) in c.gates_in(range.clone()).1.enumerate() {
                 let start = code.len();
@@ -126,22 +326,32 @@ impl Plan {
                     &g.linear,
                     if factors.is_some() { PRODUCT } else { 0 },
                 )?;
+                let last = previous.take();
                 if let Some([a, b]) = factors {
                     form(&mut code, a, 0)?;
                     form(&mut code, b, 0)?;
-                    if let Some(short) = compact(&code[start..]) {
+                    if let Some(short) = compact(&code[start..])
+                        .or_else(|| shared_sum(&code[start..], &sums, &mut lookup))
+                    {
                         code.truncate(start);
-                        code.extend(short);
+                        previous = append_short(&mut code, last, short);
                     }
                 }
                 if (i + 1) % PAGE == 0 || i + 1 == range.len() {
                     gates.push(intern(&mut pool, &mut code));
+                    previous = None;
                 }
             }
             let mut definitions = Vec::new();
-            for (i, f) in c.derived[derived.clone()].iter().rev().enumerate() {
-                form(&mut code, f, 0)?;
+            let mut page = Vec::new();
+            let mut end = base + derived.len();
+            for (i, range) in ranges.into_iter().rev().enumerate() {
+                let register = (base + derived.len() - 1 - i) as u32;
+                shorten(&mut page, &raw[range], register, &shared);
                 if (i + 1) % PAGE == 0 || i + 1 == derived.len() {
+                    encode_runs(&page, end, &mut code);
+                    page.clear();
+                    end = register as usize;
                     definitions.push(intern(&mut pool, &mut code));
                 }
             }
@@ -161,5 +371,54 @@ impl Plan {
             schedules: Default::default(),
             incoming: Default::default(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plonk::hinoki::binary_field::F128 as F;
+
+    #[test]
+    fn feedback_runs_match_individual_gates_on_both_sides() {
+        for n in 2..=PAGE as u32 {
+            for (kind, first) in [
+                (LEFT_SUM, [PRODUCT | 65, PRODUCT | 1, 130, 64]),
+                (LEFT_FEEDBACK, [PRODUCT | 65, PRODUCT | 64, 130, 1]),
+                (
+                    RIGHT_FEEDBACK,
+                    [PRODUCT | 65, PRODUCT | 64, PRODUCT | 130, 1],
+                ),
+                (COMPACT_FEEDBACK, [PRODUCT | 65, 1, 130, 64]),
+            ] {
+                let mut packed = Vec::new();
+                let mut plain = Vec::new();
+                let mut previous = None;
+                for i in 0..n {
+                    let gate = first.map(|r| r + i);
+                    plain.extend(gate);
+                    previous = append_short(&mut packed, previous, gate);
+                }
+                assert_eq!(packed.len(), 6);
+                assert_eq!(&packed[..3], &[PRODUCT, n, kind]);
+                let eval = |page: Vec<u32>| {
+                    let block = Block {
+                        slots: 0..193,
+                        derived: 0..0,
+                        gate: 3,
+                        product: 7,
+                        imports: vec![],
+                        gates: vec![Arc::from(page)],
+                        definitions: vec![],
+                    };
+                    let mut work = vec![F::ONE; block.work_len()];
+                    block.evaluate(&mut work, &|i| F::from_bits(i as u128 + 5), &|i| {
+                        F::from_bits(i as u128 * 17)
+                    });
+                    work
+                };
+                assert_eq!(eval(packed), eval(plain));
+            }
+        }
     }
 }
