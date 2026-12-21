@@ -1,9 +1,14 @@
 //! Implementations of common table layouters.
 
-use std::{
-    collections::HashMap,
-    fmt::{self, Debug},
-};
+use alloc::{format, string::String, vec::Vec};
+use core::fmt::{self, Debug};
+
+#[cfg(feature = "std")]
+use std::collections::HashMap;
+
+// Without `std` the planner keys its maps in order instead.
+#[cfg(not(feature = "std"))]
+use alloc::collections::BTreeMap as HashMap;
 
 use ff::Field;
 
@@ -16,7 +21,7 @@ use super::{Table, Value};
 /// This trait is used for implementing table assignments.
 ///
 /// [`Layouter`]: super::Layouter
-pub trait TableLayouter<F: Field>: std::fmt::Debug {
+pub trait TableLayouter<F: Field>: core::fmt::Debug {
     /// Assigns a fixed value to a table cell.
     ///
     /// Returns an error if the table cell has already been assigned to.

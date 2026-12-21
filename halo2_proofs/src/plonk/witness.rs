@@ -1,7 +1,8 @@
+use alloc::{string::String, vec, vec::Vec};
+use core::ops::RangeTo;
 use ff::Field;
-use std::ops::RangeTo;
 
-use super::super::{
+use super::{
     circuit::{Advice, Any, Assignment, Circuit, Column, Fixed, FloorPlanner, Instance, Selector},
     Error,
 };
@@ -30,7 +31,7 @@ where
         // number of blinding factors and an extra row for use in the
         // permutation argument.
         usable_rows: ..unusable_rows_start,
-        _marker: std::marker::PhantomData,
+        _marker: core::marker::PhantomData,
     };
 
     // Synthesize the circuit to obtain the witness and other information.
@@ -44,7 +45,7 @@ pub(super) struct WitnessCollection<'a, F: Field, Storage = Vec<Vec<Assigned<F>>
     pub(super) advice: Storage,
     pub(super) instances: &'a [&'a [F]],
     pub(super) usable_rows: RangeTo<usize>,
-    pub(super) _marker: std::marker::PhantomData<F>,
+    pub(super) _marker: core::marker::PhantomData<F>,
 }
 
 trait AdviceStorage<F> {
@@ -62,7 +63,10 @@ impl<F> AdviceStorage<F> for Vec<Vec<Assigned<F>>> {
 
 /// Maps the cells read by a compiled relation into a compact advice vector.
 #[cfg(feature = "unstable-hinoki")]
-#[cfg_attr(feature = "device-key", derive(Default))]
+#[cfg_attr(
+    any(feature = "device-key", feature = "device-prover"),
+    derive(Default)
+)]
 pub(in crate::plonk) struct AdviceSelection {
     rows: usize,
     columns: usize,
@@ -163,7 +167,7 @@ where
         },
         instances,
         usable_rows: ..unusable_rows_start,
-        _marker: std::marker::PhantomData,
+        _marker: core::marker::PhantomData,
     };
     C::FloorPlanner::synthesize(&mut witness, circuit, config, constants)?;
     Ok(witness.advice.values)
@@ -301,7 +305,7 @@ mod tests {
             },
             instances: &[] as &[&[Fp]],
             usable_rows: ..127,
-            _marker: std::marker::PhantomData,
+            _marker: core::marker::PhantomData,
         };
         let column = Column::<Advice>::new(1, Advice);
         for value in [1, 2] {
@@ -332,7 +336,7 @@ mod tests {
             instances,
             k: 2,
             usable_rows: ..2,
-            _marker: std::marker::PhantomData,
+            _marker: core::marker::PhantomData,
         };
         let column = Column::<Instance>::new(0, Instance);
         assert_eq!(
@@ -361,7 +365,7 @@ mod tests {
             instances: &[] as &[&[Fp]],
             k: 2,
             usable_rows: ..2,
-            _marker: std::marker::PhantomData,
+            _marker: core::marker::PhantomData,
         };
         let column = Column::<Advice>::new(0, Advice);
         assert!(matches!(
@@ -394,7 +398,7 @@ mod tests {
             instances: &[] as &[&[Fp]],
             k: 1,
             usable_rows: ..1,
-            _marker: std::marker::PhantomData,
+            _marker: core::marker::PhantomData,
         };
         let column = Column::<Advice>::new(0, Advice);
         let mut called = false;

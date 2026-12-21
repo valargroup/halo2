@@ -5,25 +5,35 @@
 //! [halo]: https://eprint.iacr.org/2019/1021
 //! [plonk]: https://eprint.iacr.org/2019/953
 
+#[cfg(feature = "std")]
 use blake2b_simd::Params as Blake2bParams;
+#[cfg(feature = "std")]
 use group::ff::{Field, FromUniformBytes, PrimeField};
 
+#[cfg(feature = "std")]
 use crate::arithmetic::CurveAffine;
+#[cfg(feature = "std")]
 use crate::poly::{
     Coeff, EvaluationDomain, ExtendedLagrangeCoeff, LagrangeCoeff, PinnedEvaluationDomain,
     Polynomial,
 };
+#[cfg(feature = "std")]
 use crate::transcript::{ChallengeScalar, EncodedChallenge, Transcript};
 
 mod assigned;
 mod circuit;
 mod error;
+#[cfg(feature = "std")]
 mod keygen;
 mod lookup;
 pub(crate) mod permutation;
+#[cfg(feature = "std")]
 mod vanishing;
+mod witness;
 
+#[cfg(feature = "std")]
 mod prover;
+#[cfg(feature = "std")]
 mod verifier;
 
 #[cfg(feature = "unstable-hinoki")]
@@ -37,12 +47,17 @@ pub mod fingerprint;
 pub use assigned::*;
 pub use circuit::*;
 pub use error::*;
+#[cfg(feature = "std")]
 pub use keygen::*;
+#[cfg(feature = "std")]
 pub use prover::*;
+#[cfg(feature = "std")]
 pub use verifier::*;
 
+#[cfg(feature = "std")]
 use std::io;
 
+#[cfg(feature = "std")]
 /// This is a verifying key which allows for the verification of proofs for a
 /// particular circuit.
 #[derive(Clone, Debug)]
@@ -57,6 +72,7 @@ pub struct VerifyingKey<C: CurveAffine> {
     transcript_repr: C::Scalar,
 }
 
+#[cfg(feature = "std")]
 impl<C: CurveAffine> VerifyingKey<C>
 where
     C::Scalar: FromUniformBytes<64>,
@@ -97,6 +113,7 @@ where
     }
 }
 
+#[cfg(feature = "std")]
 impl<C: CurveAffine> VerifyingKey<C> {
     /// Hashes a verification key into a transcript.
     pub fn hash_into<E: EncodedChallenge<C>, T: Transcript<C, E>>(
@@ -122,6 +139,7 @@ impl<C: CurveAffine> VerifyingKey<C> {
     }
 }
 
+#[cfg(feature = "std")]
 /// Minimal representation of a verification key that can be used to identify
 /// its active contents.
 #[allow(dead_code)]
@@ -134,6 +152,7 @@ pub struct PinnedVerificationKey<'a, C: CurveAffine> {
     fixed_commitments: &'a Vec<C>,
     permutation: &'a permutation::VerifyingKey<C>,
 }
+#[cfg(feature = "std")]
 /// This is a proving key which allows for the creation of proofs for a
 /// particular circuit.
 #[derive(Clone, Debug)]
@@ -148,6 +167,7 @@ pub struct ProvingKey<C: CurveAffine> {
     permutation: permutation::ProvingKey<C>,
 }
 
+#[cfg(feature = "std")]
 impl<C: CurveAffine> ProvingKey<C> {
     /// Get the underlying [`VerifyingKey`].
     pub fn get_vk(&self) -> &VerifyingKey<C> {
@@ -155,6 +175,7 @@ impl<C: CurveAffine> ProvingKey<C> {
     }
 }
 
+#[cfg(feature = "std")]
 impl<C: CurveAffine> VerifyingKey<C> {
     /// Get the underlying [`EvaluationDomain`].
     pub fn get_domain(&self) -> &EvaluationDomain<C::Scalar> {
@@ -162,22 +183,32 @@ impl<C: CurveAffine> VerifyingKey<C> {
     }
 }
 
+#[cfg(feature = "std")]
 #[derive(Clone, Copy, Debug)]
 struct Theta;
+#[cfg(feature = "std")]
 type ChallengeTheta<F> = ChallengeScalar<F, Theta>;
 
+#[cfg(feature = "std")]
 #[derive(Clone, Copy, Debug)]
 struct Beta;
+#[cfg(feature = "std")]
 type ChallengeBeta<F> = ChallengeScalar<F, Beta>;
 
+#[cfg(feature = "std")]
 #[derive(Clone, Copy, Debug)]
 struct Gamma;
+#[cfg(feature = "std")]
 type ChallengeGamma<F> = ChallengeScalar<F, Gamma>;
 
+#[cfg(feature = "std")]
 #[derive(Clone, Copy, Debug)]
 struct Y;
+#[cfg(feature = "std")]
 type ChallengeY<F> = ChallengeScalar<F, Y>;
 
+#[cfg(feature = "std")]
 #[derive(Clone, Copy, Debug)]
 struct X;
+#[cfg(feature = "std")]
 type ChallengeX<F> = ChallengeScalar<F, X>;

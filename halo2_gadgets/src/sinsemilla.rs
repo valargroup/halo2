@@ -5,13 +5,14 @@ use crate::{
     ecc::{self, EccInstructions, FixedPoints},
     utilities::{FieldValue, RangeConstrained, Var},
 };
+use alloc::{format, vec::Vec};
+use core::fmt::Debug;
 use group::ff::{Field, PrimeField};
 use halo2_proofs::{
     circuit::{Layouter, Value},
     plonk::Error,
 };
 use pasta_curves::arithmetic::CurveAffine;
-use std::fmt::Debug;
 
 pub mod chip;
 pub mod merkle;
@@ -561,8 +562,8 @@ pub(crate) mod tests {
     use group::ff::Field;
     use pasta_curves::{arithmetic::CurveExt, pallas};
 
-    use std::convert::TryInto;
-    use std::marker::PhantomData;
+    use core::convert::TryInto;
+    use core::marker::PhantomData;
     use std::sync::LazyLock;
 
     pub(crate) const PERSONALIZATION: &str = "MerkleCRH";

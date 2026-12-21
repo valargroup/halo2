@@ -10,7 +10,7 @@ use crate::plonk::{
         BinaryCircuit, InstanceShape,
     },
     keygen::assembly::assemble,
-    prover::witness::AdviceSelection,
+    witness::AdviceSelection,
     Circuit, ConstraintSystem,
 };
 

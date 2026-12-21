@@ -1,8 +1,9 @@
 //! Integer row folds and their product encoding in the binary field.
 
-use std::sync::LazyLock;
+use crate::plonk::hinoki::LazyLock;
+use alloc::{boxed::Box, vec, vec::Vec};
 
-use maybe_rayon::prelude::*;
+use crate::multicore::prelude::*;
 
 use super::super::gkr::Images;
 use super::super::{equality_table, Packed, Shape, SumClaimGf, F, FOLD_LOG};
@@ -94,28 +95,27 @@ impl ImageCache {
     }
 }
 
-/// Empty buffers for [`ImageCache`], for up to `bytes` of images: none in
-/// this build, whose measure is the prover's least memory, and on a device
-/// as much as its heap has room for.
+/// Empty buffers for [`ImageCache`], for up to `bytes` of images: on a
+/// device as much as its heap has room for, and otherwise none, so the
+/// prover's measure is its least memory.
 fn image_cache_buffers(bytes: usize) -> Vec<Vec<u128>> {
-    #[cfg(hinoki_device)]
-    return crate::hinoki::image_cache_buffers(bytes);
-    #[cfg(not(hinoki_device))]
-    {
-        let _ = bytes;
-        #[cfg(all(test, feature = "device-key"))]
-        if let Some(capacities) = TEST_BUFFERS.with(std::cell::Cell::get) {
-            return capacities.iter().map(|&n| Vec::with_capacity(n)).collect();
-        }
-        Vec::new()
+    #[cfg(feature = "device-prover")]
+    if let Some(device) = crate::plonk::hinoki::lowmem::device() {
+        return (device.image_cache_buffers)(bytes);
     }
+    let _ = bytes;
+    #[cfg(all(test, feature = "device-key"))]
+    if let Some(capacities) = TEST_BUFFERS.with(core::cell::Cell::get) {
+        return capacities.iter().map(|&n| Vec::with_capacity(n)).collect();
+    }
+    Vec::new()
 }
 
 #[cfg(all(test, feature = "device-key"))]
 thread_local! {
     /// Capacities of the buffers [`image_cache_buffers`] lends on this thread.
-    static TEST_BUFFERS: std::cell::Cell<Option<&'static [usize]>> =
-        const { std::cell::Cell::new(None) };
+    static TEST_BUFFERS: core::cell::Cell<Option<&'static [usize]>> =
+        const { core::cell::Cell::new(None) };
 }
 
 /// Runs `prove` with [`image_cache_buffers`] lending empty buffers of these
@@ -224,7 +224,7 @@ pub(super) fn integer_folds_prefix<const N: usize>(
                     let addend = weights.each_ref().map(|v| v[first_row + i]);
                     for mask in 0..1 << i {
                         table[mask | (1 << i)] =
-                            std::array::from_fn(|fold| table[mask][fold] + addend[fold]);
+                            core::array::from_fn(|fold| table[mask][fold] + addend[fold]);
                     }
                 }
             }
@@ -284,7 +284,7 @@ fn power_tables<const N: usize>(bits: usize, window_bits: usize) -> [Vec<F>; N] 
     // X generates the multiplicative group of this polynomial field.
     // The test below checks all nine prime factors of its order.
     let mut base = F::from_bits(2);
-    std::array::from_fn(|window| {
+    core::array::from_fn(|window| {
         let width = (bits - window * window_bits).min(window_bits);
         let mut value = F::ONE;
         let table = (0..1 << width)
@@ -302,7 +302,7 @@ fn power_tables<const N: usize>(bits: usize, window_bits: usize) -> [Vec<F>; N] 
 impl Powers {
     pub(super) fn word_image(&self, exponent: u64) -> F {
         let mask = (1 << ROW_POWER_WINDOW) - 1;
-        let [a, b, c, d, e, f]: [F; ROW_POWER_WINDOWS] = std::array::from_fn(|i| {
+        let [a, b, c, d, e, f]: [F; ROW_POWER_WINDOWS] = core::array::from_fn(|i| {
             self.rows[i][((exponent >> (ROW_POWER_WINDOW * i)) & mask) as usize]
         });
         ((a * b) * (c * d)) * (e * f)

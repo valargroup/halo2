@@ -57,7 +57,19 @@ pprof = { version = "0.15", features = ["criterion", "flamegraph"] }
 bench = false
 
 [features]
+default = ["std"]
+std = [
+    "arrayvec/std",
+    "blake2b_simd?/std",
+    "blake3/std",
+    "halo2_proofs/std",
+    "num-bigint/std",
+    "rand/sys_rng",
+    "subtle/std",
+    "uint/std",
+]
 test-dev-graph = [
+    "std",
     "halo2_proofs/dev-graph",
     "plotters",
     "plotters/bitmap_backend",
@@ -65,6 +77,7 @@ test-dev-graph = [
     "plotters/ttf",
 ]
 test-dependencies = [
+    "std",
     "proptest",
     "sinsemilla/test-dependencies",
 ]

@@ -39,6 +39,8 @@ and this project adheres to Rust's notion of
   personalization.
 - Dependencies on `num-bigint`, for the witnesses of the reduction, and on
   `blake3`.
+- A default `std` feature. Without it the crate builds on `core` and `alloc`,
+  without the `unstable-hinoki` binary circuits, which key generation builds.
 
 ## [0.6.0] - 2026-09-29
 ### Changed

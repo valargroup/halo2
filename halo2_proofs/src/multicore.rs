@@ -11,6 +11,7 @@ compile_error!(
     "The multicore feature flag is not supported on wasm32 architectures without atomics"
 );
 
+#[cfg(feature = "std")]
 pub use maybe_rayon::{iter::IntoParallelIterator, join, scope};
 
 #[cfg(feature = "multicore")]
@@ -29,7 +30,7 @@ pub fn current_num_threads() -> usize {
 // itself gated on `multicore`, so nothing references it in this configuration.
 #[cfg(not(feature = "multicore"))]
 #[allow(dead_code)]
-pub trait IndexedParallelIterator: std::iter::Iterator {}
+pub trait IndexedParallelIterator: core::iter::Iterator {}
 
 pub trait TryFoldAndReduce<T, E> {
     /// Implements `iter.try_fold().try_reduce()` for `rayon::iter::ParallelIterator`,
@@ -65,7 +66,7 @@ where
 #[cfg(not(feature = "multicore"))]
 impl<T, E, I> TryFoldAndReduce<T, E> for I
 where
-    I: std::iter::Iterator<Item = Result<T, E>>,
+    I: core::iter::Iterator<Item = Result<T, E>>,
 {
     fn try_fold_and_reduce(
         mut self,
@@ -106,9 +107,9 @@ where
 #[cfg(not(feature = "multicore"))]
 impl<I> TheBestReduce for I
 where
-    I: std::iter::Iterator,
+    I: core::iter::Iterator,
 {
-    type Item = <Self as std::iter::Iterator>::Item;
+    type Item = <Self as core::iter::Iterator>::Item;
 
     fn the_best_reduce(
         self,
@@ -116,5 +117,83 @@ where
         f: impl Fn(Self::Item, Self::Item) -> Self::Item + Send + Sync,
     ) -> Option<Self::Item> {
         self.reduce(f)
+    }
+}
+
+/// Rayon's prelude, which runs in order without the `multicore` feature.
+#[cfg(all(feature = "unstable-hinoki", feature = "std"))]
+pub(crate) mod prelude {
+    pub use maybe_rayon::prelude::*;
+}
+
+/// The parts of rayon's prelude the prover uses, run in order, for builds
+/// without `std` and so without threads.
+#[cfg(all(feature = "unstable-hinoki", not(feature = "std")))]
+pub(crate) mod prelude {
+    use core::slice::{Chunks, ChunksExact, ChunksExactMut, ChunksMut, Iter, IterMut};
+
+    /// Rayon's `IntoParallelIterator`.
+    pub(crate) trait IntoParallelIterator: IntoIterator + Sized {
+        /// Iterates in order.
+        fn into_par_iter(self) -> Self::IntoIter {
+            self.into_iter()
+        }
+    }
+
+    impl<I: IntoIterator> IntoParallelIterator for I {}
+
+    /// Rayon's `ParallelSlice`, with `par_iter` from `IntoParallelRefIterator`.
+    pub(crate) trait ParallelSlice<T> {
+        /// [`slice::iter`].
+        fn par_iter(&self) -> Iter<'_, T>;
+        /// [`slice::chunks`].
+        fn par_chunks(&self, size: usize) -> Chunks<'_, T>;
+        /// [`slice::chunks_exact`].
+        fn par_chunks_exact(&self, size: usize) -> ChunksExact<'_, T>;
+    }
+
+    impl<T> ParallelSlice<T> for [T] {
+        fn par_iter(&self) -> Iter<'_, T> {
+            self.iter()
+        }
+
+        fn par_chunks(&self, size: usize) -> Chunks<'_, T> {
+            self.chunks(size)
+        }
+
+        fn par_chunks_exact(&self, size: usize) -> ChunksExact<'_, T> {
+            self.chunks_exact(size)
+        }
+    }
+
+    /// Rayon's `ParallelSliceMut`, with `par_iter_mut` from
+    /// `IntoParallelRefMutIterator`.
+    pub(crate) trait ParallelSliceMut<T> {
+        /// [`slice::iter_mut`].
+        fn par_iter_mut(&mut self) -> IterMut<'_, T>;
+        /// [`slice::chunks_mut`].
+        fn par_chunks_mut(&mut self, size: usize) -> ChunksMut<'_, T>;
+        /// [`slice::chunks_exact_mut`].
+        fn par_chunks_exact_mut(&mut self, size: usize) -> ChunksExactMut<'_, T>;
+        /// [`slice::sort_unstable_by_key`].
+        fn par_sort_unstable_by_key<K: Ord>(&mut self, key: impl FnMut(&T) -> K);
+    }
+
+    impl<T> ParallelSliceMut<T> for [T] {
+        fn par_iter_mut(&mut self) -> IterMut<'_, T> {
+            self.iter_mut()
+        }
+
+        fn par_chunks_mut(&mut self, size: usize) -> ChunksMut<'_, T> {
+            self.chunks_mut(size)
+        }
+
+        fn par_chunks_exact_mut(&mut self, size: usize) -> ChunksExactMut<'_, T> {
+            self.chunks_exact_mut(size)
+        }
+
+        fn par_sort_unstable_by_key<K: Ord>(&mut self, key: impl FnMut(&T) -> K) {
+            self.sort_unstable_by_key(key)
+        }
     }
 }

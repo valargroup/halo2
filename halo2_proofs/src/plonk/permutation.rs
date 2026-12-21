@@ -1,11 +1,17 @@
+use alloc::{vec, vec::Vec};
+
 use super::circuit::{Any, Column};
+#[cfg(feature = "std")]
 use crate::{
     arithmetic::CurveAffine,
     poly::{Coeff, ExtendedLagrangeCoeff, LagrangeCoeff, Polynomial},
 };
 
+#[cfg(feature = "std")]
 pub(crate) mod keygen;
+#[cfg(feature = "std")]
 pub(crate) mod prover;
+#[cfg(feature = "std")]
 pub(crate) mod verifier;
 
 /// A permutation argument.
@@ -70,11 +76,13 @@ impl Argument {
 }
 
 /// The verifying key for a single permutation argument.
+#[cfg(feature = "std")]
 #[derive(Clone, Debug)]
 pub(crate) struct VerifyingKey<C: CurveAffine> {
     commitments: Vec<C>,
 }
 
+#[cfg(feature = "std")]
 impl<C: CurveAffine> VerifyingKey<C> {
     /// The commitments to the permutation columns (one per column), for Lean fixture export.
     #[cfg(feature = "unstable-verifier-fingerprint")]
@@ -84,6 +92,7 @@ impl<C: CurveAffine> VerifyingKey<C> {
 }
 
 /// The proving key for a single permutation argument.
+#[cfg(feature = "std")]
 #[derive(Clone, Debug)]
 pub(crate) struct ProvingKey<C: CurveAffine> {
     permutations: Vec<Polynomial<C::Scalar, LagrangeCoeff>>,

@@ -3,7 +3,8 @@
 
 mod trace_packing;
 
-use maybe_rayon::prelude::*;
+use crate::multicore::prelude::*;
+use alloc::{vec, vec::Vec};
 
 use crate::multicore::TheBestReduce;
 
@@ -29,7 +30,7 @@ pub(super) fn reduce_masked(
     layout: BinaryMasks,
     prover: Option<(&Packed, &[F])>,
 ) -> Option<(Vec<F>, F)> {
-    let mask_weights = std::mem::take(&mut claim.mask_weights);
+    let mask_weights = core::mem::take(&mut claim.mask_weights);
     let affine_words = layout.affine_words();
     if mask_weights.len() != affine_words {
         return None;
@@ -653,7 +654,7 @@ fn tensor_slices(eq: &[F], witness: &Packed) -> [F; LANES] {
 }
 
 fn set_bits(mut bits: u128) -> impl Iterator<Item = usize> {
-    std::iter::from_fn(move || {
+    core::iter::from_fn(move || {
         if bits == 0 {
             return None;
         }

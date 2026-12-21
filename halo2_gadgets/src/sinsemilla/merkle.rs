@@ -1,5 +1,6 @@
 //! Gadgets for implementing a Merkle tree with Sinsemilla.
 
+use alloc::format;
 use halo2_proofs::{
     circuit::{Chip, Layouter, Value},
     plonk::Error,

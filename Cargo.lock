@@ -947,6 +947,7 @@ dependencies = [
  "rand_core 0.10.1",
  "ruzstd",
  "serde",
+ "spin 0.9.9",
  "tabbycat",
  "tracing",
  "zstd",

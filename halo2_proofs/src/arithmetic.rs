@@ -1,13 +1,18 @@
 //! This module provides common utilities, traits and structures for group,
 //! field and polynomial arithmetic.
 
+use alloc::{vec, vec::Vec};
 pub use ff::Field;
+#[cfg(feature = "std")]
 use group::{ff::PrimeField, Group as _, GroupOpsOwned, ScalarMulOwned};
+#[cfg(feature = "std")]
 use maybe_rayon::prelude::*;
 pub use pasta_curves::arithmetic::*;
 
+#[cfg(feature = "std")]
 use crate::multicore::{self, TheBestReduce};
 
+#[cfg(feature = "std")]
 /// This represents an element of a group with basic operations that can be
 /// performed. This allows an FFT implementation (for example) to operate
 /// generically over either a field or elliptic curve group.
@@ -16,6 +21,7 @@ pub trait FftGroup<Scalar: Field>:
 {
 }
 
+#[cfg(feature = "std")]
 impl<T, Scalar> FftGroup<Scalar> for T
 where
     Scalar: Field,
@@ -23,6 +29,7 @@ where
 {
 }
 
+#[cfg(feature = "std")]
 #[derive(Clone, Copy)]
 enum Bucket<C: CurveAffine> {
     None,
@@ -30,6 +37,7 @@ enum Bucket<C: CurveAffine> {
     Projective(C::Curve),
 }
 
+#[cfg(feature = "std")]
 impl<C: CurveAffine> Bucket<C> {
     fn add_assign(&mut self, other: C) {
         *self = match *self {
@@ -54,12 +62,14 @@ impl<C: CurveAffine> Bucket<C> {
     }
 }
 
+#[cfg(feature = "std")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct BoothDigit {
     magnitude: usize,
     negative: bool,
 }
 
+#[cfg(feature = "std")]
 fn booth_digit(bytes: &[u8], window_bits: usize, window: usize) -> BoothDigit {
     debug_assert!(window_bits > 0);
     debug_assert!(window_bits < u64::BITS as usize);
@@ -102,6 +112,7 @@ fn booth_digit(bytes: &[u8], window_bits: usize, window: usize) -> BoothDigit {
     }
 }
 
+#[cfg(feature = "std")]
 fn booth_window_count<R: AsRef<[u8]>>(reprs: &[R], window_bits: usize) -> usize {
     debug_assert!(window_bits > 0);
 
@@ -120,12 +131,14 @@ fn booth_window_count<R: AsRef<[u8]>>(reprs: &[R], window_bits: usize) -> usize 
     repr_bits / window_bits + 1
 }
 
+#[cfg(feature = "std")]
 #[derive(Clone)]
 struct BoothBuckets<C: CurveAffine> {
     c: usize,
     coeffs: Vec<Bucket<C>>,
 }
 
+#[cfg(feature = "std")]
 impl<C: CurveAffine> BoothBuckets<C> {
     fn new(c: usize) -> Self {
         Self {
@@ -163,6 +176,7 @@ impl<C: CurveAffine> BoothBuckets<C> {
     }
 }
 
+#[cfg(feature = "std")]
 /// Performs a small multi-exponentiation operation.
 /// Uses the double-and-add algorithm with doublings shared across points.
 pub fn small_multiexp<C: CurveAffine>(coeffs: &[C::Scalar], bases: &[C]) -> C::Curve {
@@ -187,6 +201,7 @@ pub fn small_multiexp<C: CurveAffine>(coeffs: &[C::Scalar], bases: &[C]) -> C::C
     acc
 }
 
+#[cfg(feature = "std")]
 /// Multiscalar multiplication for public scalars and bases.
 ///
 /// This variable-time entry point tries the curve-specific backend before the
@@ -197,6 +212,7 @@ pub(crate) fn best_multiexp_public<C: CurveAffine>(coeffs: &[C::Scalar], bases: 
     C::CurveExt::try_multiexp_vartime(coeffs, bases).unwrap_or_else(|| best_multiexp(coeffs, bases))
 }
 
+#[cfg(feature = "std")]
 /// Performs a multi-exponentiation operation.
 ///
 /// This function will panic if coeffs and bases have a different length.
@@ -245,12 +261,14 @@ pub fn best_multiexp<C: CurveAffine>(coeffs: &[C::Scalar], bases: &[C]) -> C::Cu
     }
 }
 
+#[cfg(feature = "std")]
 fn should_parallelize_multiexp(num_coeffs: usize, num_threads: usize) -> bool {
     // The parallel algorithm shifts each window result independently. With a
     // single worker, this only adds doublings compared to serial evaluation.
     num_threads > 1 && num_coeffs > num_threads
 }
 
+#[cfg(feature = "std")]
 /// Performs a radix-$2$ Fast-Fourier Transformation (FFT) on a vector of size
 /// $n = 2^k$, when provided `log_n` = $k$ and an element of multiplicative
 /// order $n$ called `omega` ($\omega$). The result is that the vector `a`, when
@@ -326,6 +344,7 @@ pub fn best_fft<Scalar: Field, G: FftGroup<Scalar>>(a: &mut [G], omega: Scalar, 
     }
 }
 
+#[cfg(feature = "std")]
 /// This perform recursive butterfly arithmetic
 pub fn recursive_butterfly_arithmetic<Scalar: Field, G: FftGroup<Scalar>>(
     a: &mut [G],
@@ -366,6 +385,7 @@ pub fn recursive_butterfly_arithmetic<Scalar: Field, G: FftGroup<Scalar>>(
     }
 }
 
+#[cfg(feature = "std")]
 /// This evaluates a provided polynomial (in coefficient form) at `point`.
 pub fn eval_polynomial<F: Field>(poly: &[F], point: F) -> F {
     // TODO: parallelize?
@@ -374,6 +394,7 @@ pub fn eval_polynomial<F: Field>(poly: &[F], point: F) -> F {
         .fold(F::ZERO, |acc, coeff| acc * point + coeff)
 }
 
+#[cfg(feature = "std")]
 /// This computes the inner product of two vectors `a` and `b`.
 ///
 /// This function will panic if the two vectors are not the same size.
@@ -389,6 +410,7 @@ pub fn compute_inner_product<F: Field>(a: &[F], b: &[F]) -> F {
     acc
 }
 
+#[cfg(feature = "std")]
 /// Divides polynomial `a` in `X` by `X - b` with
 /// no remainder.
 pub fn kate_division<'a, F: Field, I: IntoIterator<Item = &'a F>>(a: I, mut b: F) -> Vec<F>
@@ -412,6 +434,7 @@ where
     q
 }
 
+#[cfg(feature = "std")]
 /// This simple utility function will parallelize an operation that is to be
 /// performed over a mutable slice.
 pub fn parallelize<T: Send, F: Fn(&mut [T], usize) + Send + Sync + Clone>(v: &mut [T], f: F) {
@@ -433,6 +456,7 @@ pub fn parallelize<T: Send, F: Fn(&mut [T], usize) + Send + Sync + Clone>(v: &mu
     });
 }
 
+#[cfg(feature = "std")]
 fn log2_floor(num: usize) -> u32 {
     assert!(num > 0);
 
@@ -488,13 +512,13 @@ pub fn lagrange_interpolate<F: VartimeField>(points: &[F], evals: &[F]) -> Vec<F
                 product.resize(tmp.len() + 1, F::ZERO);
                 for ((a, b), product) in tmp
                     .iter()
-                    .chain(std::iter::once(&F::ZERO))
-                    .zip(std::iter::once(&F::ZERO).chain(tmp.iter()))
+                    .chain(core::iter::once(&F::ZERO))
+                    .zip(core::iter::once(&F::ZERO).chain(tmp.iter()))
                     .zip(product.iter_mut())
                 {
                     *product = *a * (-denom * x_k) + *b * denom;
                 }
-                std::mem::swap(&mut tmp, &mut product);
+                core::mem::swap(&mut tmp, &mut product);
             }
             assert_eq!(tmp.len(), points.len());
             assert_eq!(product.len(), points.len() - 1);

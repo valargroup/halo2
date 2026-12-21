@@ -1,14 +1,22 @@
 //! Synthesize the circuit witness and construct a Hinoki proof.
 
+use alloc::{
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
 use pasta_curves::pallas::Base as Fp;
 
 use crate::plonk::hinoki::{
     circuit::relation::Packed,
     pcs::{bitz::COLUMNS, CommittedWitness},
 };
-#[cfg(not(hinoki_device))]
+#[cfg(feature = "std")]
+use crate::plonk::Circuit;
+#[cfg(any(feature = "std", feature = "device-prover"))]
 use crate::plonk::{
-    assigned::evaluate_columns_vartime, prover::witness::synthesize_selected_advice, Circuit,
+    assigned::evaluate_columns_vartime,
+    witness::{synthesize_selected_advice, AdviceSelection},
     ConstraintSystem,
 };
 
@@ -20,7 +28,7 @@ use super::{
 
 impl HinokiKey {
     /// Synthesize and prove using the masked fp64 path.
-    #[cfg(not(hinoki_device))]
+    #[cfg(feature = "std")]
     pub fn prove_circuit_with_binary<C: Circuit<Fp>>(
         &self,
         circuit: &C,
@@ -28,7 +36,7 @@ impl HinokiKey {
         inputs: &[bool],
     ) -> Result<HinokiProof, String> {
         stage("fp64 synthesis start");
-        let advice = self.circuit_advice(circuit, instance)?;
+        let advice = self.circuit_advice(circuit, instance, &self.advice_selection)?;
         stage("fp64 synthesis");
         let selection = &self.advice_selection;
         self.prove_with_advice(instance, inputs, move |cell| {
@@ -124,11 +132,14 @@ impl HinokiKey {
         })
     }
 
-    #[cfg(not(hinoki_device))]
-    pub(in crate::plonk::hinoki) fn circuit_advice<C: Circuit<Fp>>(
+    /// The values of the advice cells in `selection`, synthesized from
+    /// `circuit` for `instance`, in the order of their ranks.
+    #[cfg(any(feature = "std", feature = "device-prover"))]
+    pub(in crate::plonk::hinoki) fn circuit_advice<C: crate::plonk::Circuit<Fp>>(
         &self,
         circuit: &C,
         instance: &[&[Fp]],
+        selection: &AdviceSelection,
     ) -> Result<Vec<Fp>, String> {
         if !self.accepts_instance(instance) {
             return Err("wrong instance or advice shape".into());
@@ -143,7 +154,7 @@ impl HinokiKey {
             cs.constants,
             cs.num_advice_columns,
             self.relation.usable_rows_end,
-            &self.advice_selection,
+            selection,
         )
         .map_err(|err| err.to_string())?;
         let [advice] = evaluate_columns_vartime(vec![advice])
@@ -154,7 +165,7 @@ impl HinokiKey {
 }
 
 fn stage(name: &str) {
-    #[cfg(not(hinoki_device))]
+    #[cfg(feature = "std")]
     if std::env::var_os("HALO2_FULL_BITZ_TRACE").is_some() {
         let ns = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

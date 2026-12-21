@@ -2,13 +2,17 @@
 
 pub(super) mod single_pass;
 
+// The V1 planner sorts with a std crate.
+#[cfg(feature = "std")]
 mod v1;
+use alloc::{string::String, vec::Vec};
+#[cfg(feature = "std")]
 pub use v1::{V1Pass, V1};
 
 #[cfg(test)]
 mod tests;
 
-use std::fmt;
+use core::fmt;
 
 use ff::Field;
 

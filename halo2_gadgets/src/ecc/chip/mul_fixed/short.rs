@@ -1,4 +1,4 @@
-use std::convert::TryInto;
+use core::convert::TryInto;
 
 use super::super::{EccPoint, EccScalarFixedShort, FixedPoints, L_SCALAR_SHORT, NUM_WINDOWS_SHORT};
 use crate::{ecc::chip::MagnitudeSign, utilities::bool_check};
@@ -308,6 +308,7 @@ impl<Fixed: FixedPoints<pallas::Affine>> Config<Fixed> {
 
 #[cfg(test)]
 pub mod tests {
+    use core::marker::PhantomData;
     use group::{ff::PrimeField, Group};
     use halo2_proofs::{
         arithmetic::CurveAffine,
@@ -317,7 +318,6 @@ pub mod tests {
     };
     use pasta_curves::{arithmetic::CurveExt, pallas};
     use rand::{rand_core::UnwrapErr, rngs::SysRng};
-    use std::marker::PhantomData;
 
     use crate::{
         ecc::{

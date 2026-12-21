@@ -104,14 +104,14 @@ jobs:
         threads: [multicore, single]
         include:
           # `halo2_gadgets` depends on `halo2_proofs` without default features.
-          # The single-threaded jobs also run the `device-key` tests, since a
-          # device proves single-threaded.
+          # The single-threaded jobs also run the `device-key` and
+          # `device-prover` tests, since a device proves single-threaded.
           - threads: multicore
             gadget_features: ",halo2_proofs/multicore"
           - threads: single
             name_suffix: " without multicore"
             extra_flags: --no-default-features
-            proofs_features: ",device-key"
+            proofs_features: ",device-key,device-prover"
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -180,6 +180,30 @@ jobs:
           cargo build
           $FEATURE_FLAGS
           --target ${{ matrix.target }}
+
+  build-device:
+    name: Build the device prover without std
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: thumbv7em-none-eabihf
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Add target
+        run: rustup target add thumbv7em-none-eabihf
+      # The target has no `std`, so this fails if either crate needs it.
+      - name: cargo build
+        run: >
+          cargo build
+          --target thumbv7em-none-eabihf
+          --package halo2_proofs
+          --package halo2_gadgets
+          --no-default-features
+          --features halo2_proofs/device-prover,halo2_gadgets/unstable-hinoki
 
   bitrot:
     name: Bitrot check

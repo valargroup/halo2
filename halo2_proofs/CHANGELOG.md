@@ -15,6 +15,18 @@ and this project adheres to Rust's notion of
   missing or mismatched context. `ConstraintSystem::require_exact_binary_bindings`
   also checks for one binding of the specified width per assigned cell and
   rejects bindings to unassigned cells in that column.
+- A default `std` feature. Without it the crate builds on `core` and `alloc`
+  with the circuit API and witness synthesis, and with the new `device-prover`
+  feature Hinoki's low-memory prover: `DeviceKey::synthesize` keeps the advice
+  the prover reads, and `DeviceKey::prove_with_device` proves from it with the
+  randomness, row-image buffers and schedule frames a `Device` lends. Without
+  `std` a device proof's only randomness is `Device::fill_random`, and a core
+  without carry-less multiply instructions links `halo2_hinoki_clmul64` and
+  `halo2_hinoki_f128_mul`.
+
+### Changed
+- Dependents that disable default features must enable `std` to keep the
+  rest of the crate.
 
 ## [0.4.2] - 2026-11-26
 ### Added

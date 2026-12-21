@@ -3,7 +3,8 @@ use crate::utilities::{
     lookup_range_check::{PallasLookupRangeCheck, PallasLookupRangeCheckConfig},
     {bool_check, ternary},
 };
-use std::{
+use alloc::vec::Vec;
+use core::{
     convert::TryInto,
     ops::{Deref, Range},
 };
@@ -277,7 +278,7 @@ impl<Lookup: PallasLookupRangeCheck> Config<Lookup> {
                 }
 
                 let zs = {
-                    let mut zs = std::iter::empty()
+                    let mut zs = core::iter::empty()
                         .chain(Some(z_init))
                         .chain(zs_incomplete_hi)
                         .chain(zs_incomplete_lo)
@@ -486,7 +487,7 @@ pub mod tests {
         let column = chip.config().advices[0];
 
         fn constrain_equal_non_id<
-            EccChip: EccInstructions<pallas::Affine, Point = EccPoint> + Clone + Eq + std::fmt::Debug,
+            EccChip: EccInstructions<pallas::Affine, Point = EccPoint> + Clone + Eq + core::fmt::Debug,
         >(
             chip: EccChip,
             mut layouter: impl Layouter<pallas::Base>,
@@ -603,6 +604,7 @@ pub mod tests {
                 UtilitiesInstructions,
             },
         };
+        use alloc::collections::BTreeSet;
         use group::Group;
         use halo2_proofs::{
             circuit::{Layouter, SimpleFloorPlanner, Value},
@@ -612,7 +614,6 @@ pub mod tests {
             },
         };
         use pasta_curves::{arithmetic::CurveExt, pallas};
-        use std::collections::BTreeSet;
 
         /// An `Assignment` that records the copy constraints and selector enables, so a test
         /// can inspect both which equality constraints and at which rows they were emitted.

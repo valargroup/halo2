@@ -11,7 +11,10 @@ mod prime_fingerprints;
 #[cfg(all(test, feature = "device-key"))]
 pub(in crate::plonk::hinoki) use integer_folds::with_image_cache;
 
-use std::{num::NonZeroU32, time::Instant};
+use alloc::{boxed::Box, vec, vec::Vec};
+use core::num::NonZeroU32;
+#[cfg(feature = "std")]
+use std::time::Instant;
 
 use ff::{Field, FromUniformBytes, PrimeField};
 use pasta_curves::pallas::Base as Fp;
@@ -44,7 +47,7 @@ const QUOTIENT_BYTES: usize = QUOTIENT_BITS.div_ceil(8);
 
 #[derive(Clone, Copy)]
 #[cfg_attr(
-    any(feature = "device-key", hinoki_device),
+    any(feature = "device-key", feature = "device-prover"),
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub(in crate::plonk::hinoki) struct Layout {
@@ -171,7 +174,7 @@ impl Layout {
         for (i, pad) in rounds.as_flattened_mut().iter_mut().enumerate() {
             let slot = &mut witness.words[start + 2 * i..][..2];
             loop {
-                let bytes = std::array::from_fn(|j| slot[j / 8].to_le_bytes()[j % 8]);
+                let bytes = core::array::from_fn(|j| slot[j / 8].to_le_bytes()[j % 8]);
                 if let Some(value) = Fq2::from_bytes(&bytes) {
                     *pad = value;
                     break;
@@ -477,7 +480,9 @@ pub(super) fn reduce(
     claim: &Claim<'_>,
     prover: Option<Prover<'_>>,
 ) -> Option<SumClaimGf<'static>> {
+    #[cfg(feature = "std")]
     let timing = prover.is_some() && std::env::var_os("HALO2_BITZ_OPENING_TIMINGS").is_some();
+    #[cfg(feature = "std")]
     let start = Instant::now();
     let powers = &*POWERS;
     let shape = layout.shape;
@@ -534,6 +539,7 @@ pub(super) fn reduce(
             factors,
         });
     }
+    #[cfg(feature = "std")]
     let folded = Instant::now();
     let mut checks = fingerprint_bridge(exchange, layout, powers, claim, padded)?;
     let equation = fp64_equation(layout, claim, &announced);
@@ -571,6 +577,7 @@ pub(super) fn reduce(
         }
         trees.push(Tree { lane, factors });
     }
+    #[cfg(feature = "std")]
     let prepared = Instant::now();
     let stored;
     let computed;
@@ -715,6 +722,7 @@ pub(super) fn reduce(
             .extend(padding_terms(shape, layout.first_bit, &padding));
     }
     result.mask_weights = mask_weights;
+    #[cfg(feature = "std")]
     if timing {
         eprintln!(
             "fp64_opening folds_ms={:.3} fingerprints_ms={:.3} gkr_ms={:.3}",

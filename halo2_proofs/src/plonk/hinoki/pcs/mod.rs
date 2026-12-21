@@ -15,6 +15,7 @@ use self::{
     beep::PackedClaim,
     commitment::{Hash, Oracle},
 };
+use alloc::{boxed::Box, vec, vec::Vec};
 
 use super::{
     binary_field::{dot, equality_table, F128 as F},
@@ -34,7 +35,7 @@ const FP64_REDUCTION_DOMAIN: &str = "Halo2 BitZ Akita reduction v1";
 
 #[derive(Clone, Copy)]
 #[cfg_attr(
-    any(feature = "device-key", hinoki_device),
+    any(feature = "device-key", feature = "device-prover"),
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub(super) struct Shape {
@@ -181,7 +182,7 @@ pub(super) struct PairedProof {
 
 #[derive(Clone, Copy)]
 #[cfg_attr(
-    any(feature = "device-key", hinoki_device),
+    any(feature = "device-key", feature = "device-prover"),
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub(super) struct BinaryMasks {

@@ -1,5 +1,6 @@
 //! Constants required for the ECC chip.
 
+use alloc::vec::Vec;
 use arrayvec::ArrayVec;
 use group::ff::{Field, PrimeField};
 use halo2_proofs::arithmetic::lagrange_interpolate;

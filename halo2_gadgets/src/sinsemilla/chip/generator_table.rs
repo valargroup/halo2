@@ -1,3 +1,4 @@
+use alloc::vec;
 use ff::PrimeFieldBits;
 use group::ff::PrimeField;
 use halo2_proofs::{

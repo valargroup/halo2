@@ -19,7 +19,7 @@ use crate::{
     },
 };
 
-pub(in crate::plonk) mod witness;
+use super::witness;
 
 /// This creates a proof for the provided `circuit` when given the public
 /// parameters `params` and the proving key [`ProvingKey`] that was
