@@ -177,6 +177,20 @@ impl Table<'_> {
         debug_assert!(width.is_power_of_two());
         self.0[i & (width - 1)] * self.1[i >> width.trailing_zeros()]
     }
+    // Four adjacent weights usually share the same high factor. A run
+    // straddling a row boundary must use each index's own high factor.
+    #[inline]
+    fn four(self, i: usize) -> [F; 4] {
+        let width = self.0.len();
+        debug_assert!(width.is_power_of_two());
+        let start = i & (width - 1);
+        if let Some(row) = self.0[start..].first_chunk::<4>() {
+            let scale = self.1[i >> width.trailing_zeros()];
+            crate::plonk::hinoki::binary_field::independent_products(*row, [scale; 4])
+        } else {
+            std::array::from_fn(|k| self.at(i + k))
+        }
+    }
     // Summing equality weights over a coordinate eliminates that coordinate.
     // This also works at Boolean challenges, with no divisions.
     fn split(self, width: usize) -> (Vec<F>, Vec<F>) {
@@ -274,9 +288,13 @@ impl Plan {
                 buffer.resize(base + b.work_len(), F::ZERO);
                 let work = &mut buffer[base..];
                 let saved = std::mem::replace(&mut work[0], F::ZERO);
-                b.evaluate(work, &|j| gates.at(p.gate + (j - b.gate)), &|j| {
-                    products.at(p.product + (j - b.product))
-                });
+                b.evaluate_with(
+                    work,
+                    &|j| gates.at(p.gate + (j - b.gate)),
+                    &|j| products.at(p.product + (j - b.product)),
+                    &|j| gates.four(p.gate + (j - b.gate)),
+                    &|j| products.four(p.product + (j - b.product)),
+                );
                 constant += b.finish(i, work, &mut pending);
                 if start == 0 {
                     work.copy_within(1..1 + n, 0);
@@ -325,5 +343,22 @@ impl Plan {
             },
             constant,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batched_weights_match_individual_lookups_across_rows() {
+        let high = [F::ONE, F::ZERO, F::from_bits(u128::MAX), F::from_bits(7)];
+        let low = std::array::from_fn::<_, 8, _>(|i| F::from_bits((i as u128 + 1) << 120));
+        for width in [1, 2, 4, 8] {
+            let table = Table(&low[..width], &high);
+            for i in 0..=width * high.len() - 4 {
+                assert_eq!(table.four(i), std::array::from_fn(|k| table.at(i + k)));
+            }
+        }
     }
 }

@@ -310,6 +310,25 @@ impl Block {
         gate: &impl Fn(usize) -> F,
         product: &impl Fn(usize) -> F,
     ) {
+        self.evaluate_with(
+            work,
+            gate,
+            product,
+            &|i| std::array::from_fn(|k| gate(i + k)),
+            &|i| std::array::from_fn(|k| product(i + k)),
+        )
+    }
+
+    // The batch callbacks must return the same four consecutive weights
+    // as the scalar callbacks, starting at the supplied absolute index.
+    pub(super) fn evaluate_with(
+        &self,
+        work: &mut [F],
+        gate: &impl Fn(usize) -> F,
+        product: &impl Fn(usize) -> F,
+        gates: &impl Fn(usize) -> [F; 4],
+        products: &impl Fn(usize) -> [F; 4],
+    ) {
         let mut p = self.product;
         let mut i = self.gate;
         for page in self.gates.iter() {
@@ -331,8 +350,8 @@ impl Block {
                     let mut previous = F::ZERO;
                     let paired = count / 4 * 4;
                     for base in (0..paired).step_by(4) {
-                        let gs = std::array::from_fn::<_, 4, _>(|k| gate(i + base + k));
-                        let ls = std::array::from_fn(|k| product(p + base + k));
+                        let gs = gates(i + base);
+                        let ls = products(p + base);
                         let rs = independent_products(gs, ls);
                         for n in 0..4 {
                             let k = base + n;
