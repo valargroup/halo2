@@ -276,11 +276,57 @@ fn masked_quotient(
 /// Encode a small-field congruence as one bounded integer product check.
 /// The prover fixes the quotient with a precommitted XOR pad. The signed
 /// integer check has magnitude far below the binary group's order.
-///
-/// Ledger: `terms` passes each of the `count` terms, a bit and its coefficient, to the closure
-/// it is given. The terms are public and quick to work out, and a list of them is megabytes
-/// that a device pages out and back in for every pass. One pass here gives both the sum and
-/// the factors.
+#[cfg(not(hinoki_paged))]
+fn congruence(
+    exchange: &mut Exchange<'_>,
+    powers: &Powers,
+    terms: &[(usize, u64)],
+    target: u64,
+    modulus: u64,
+    pad: usize,
+    witness: Option<&Packed>,
+) -> Option<Vec<Factor>> {
+    let clear = if let Some(w) = witness {
+        let sum: u128 = terms
+            .iter()
+            .filter(|&&(bit, _)| w.bit(bit))
+            .map(|&(_, coefficient)| u128::from(coefficient))
+            .sum();
+        if sum % u128::from(modulus) != u128::from(target) {
+            return None;
+        }
+        Some((w, u64::try_from(sum / u128::from(modulus)).ok()?))
+    } else {
+        None
+    };
+    let masked = masked_quotient(exchange, pad, clear)?;
+    let mut factors = Vec::with_capacity(terms.len() + QUOTIENT_BITS + 1);
+    factors.push(Factor::constant(negative_image(
+        powers,
+        u128::from(target) + u128::from(modulus) * u128::from(masked),
+    )));
+    factors.extend(
+        terms
+            .iter()
+            .map(|&(bit, coefficient)| Factor::power(bit, powers.word_image(coefficient))),
+    );
+    for i in 0..QUOTIENT_BITS {
+        let exponent = u128::from(modulus) << i;
+        let image = if (masked >> i) & 1 == 0 {
+            negative_image(powers, exponent)
+        } else {
+            powers.at(exponent)
+        };
+        factors.push(Factor::power(pad + i, image));
+    }
+    Some(factors)
+}
+
+/// The same check on a paged device. `terms` passes each of the `count` terms, a bit and its
+/// coefficient, to the closure it is given. The terms are public and quick to work out, and a
+/// list of them is megabytes that the device pages out and back in for every pass. One pass
+/// here gives both the sum and the factors.
+#[cfg(hinoki_paged)]
 #[inline(never)]
 fn congruence(
     exchange: &mut Exchange<'_>,
@@ -298,7 +344,7 @@ fn congruence(
     let mut sum = 0u128;
     terms(&mut |bit, coefficient| {
         if let Some(w) = witness {
-            // Ledger: summed under a mask, with no branch on the witness bits.
+            // Summed under a mask, with no branch on the witness bits.
             sum += u128::from(coefficient & 0u64.wrapping_sub(u64::from(w.bit(bit))));
         }
         factors.push(Factor::power(bit, powers.word_image(coefficient)));
@@ -328,8 +374,45 @@ fn congruence(
     Some(factors)
 }
 
+#[cfg(not(hinoki_paged))]
+fn pallas_bridge(layout: Layout, claim: &Claim<'_>) -> (Vec<(usize, Canonical)>, Canonical) {
+    let mut terms = Vec::with_capacity(COLUMNS * layout.column_bits + 256 * layout.pallas.words());
+    let mut target = claim.pallas_target;
+    let mut weight = Fp::ONE;
+    let radix = Fp::from(1u64 << LIMB_BITS);
+    for (i, &masked) in claim.announced_columns.iter().enumerate() {
+        target -= weight * Fp::from(masked);
+        let start = layout.column_start() + 64 * i;
+        let mut coefficient = weight;
+        for j in 0..layout.column_bits {
+            let signed = if (masked >> j) & 1 == 0 {
+                coefficient
+            } else {
+                -coefficient
+            };
+            terms.push((start + j, Canonical::new(signed)));
+            coefficient = coefficient.double();
+        }
+        weight *= radix;
+    }
+    let modulus = Canonical::modulus();
+    for (i, &pad_weight) in claim.pallas_weights.iter().enumerate() {
+        if pad_weight == Fp::ZERO {
+            continue;
+        }
+        let start = layout.pallas_start() + 256 * i;
+        let mut coefficient = Canonical::new(-pad_weight);
+        for j in 0..256 {
+            terms.push((start + j, coefficient));
+            coefficient = coefficient.double(modulus);
+        }
+    }
+    (terms, Canonical::new(target))
+}
+
 /// The Pallas bridge's terms, each a bit and its coefficient, passed to `visit` in order, and
-/// the bridge's target. Ledger: nothing is kept, see [`congruence`].
+/// the bridge's target, on a paged device. Nothing is kept: see [`congruence`].
+#[cfg(hinoki_paged)]
 #[inline(never)]
 fn pallas_bridge(
     layout: Layout,
@@ -344,9 +427,9 @@ fn pallas_bridge(
         let start = layout.column_start() + 64 * i;
         let mut coefficient = weight;
         for j in 0..layout.column_bits {
-            // Ledger: the sign is applied by arithmetic. The column is in the proof, so a
-            // branch on its bits told the host nothing, but at `z` the pages touched followed
-            // it (see `Canonical::double`).
+            // The sign is applied by arithmetic. The column is in the proof, so a branch on
+            // its bits tells the host nothing, but at `z` the pages touched follow it (see
+            // `Canonical::double`).
             let signed = coefficient - Fp::from((masked >> j) & 1) * coefficient.double();
             visit(start + j, Canonical::new(signed));
             coefficient = coefficient.double();
@@ -368,6 +451,67 @@ fn pallas_bridge(
     Canonical::new(target)
 }
 
+#[cfg(not(hinoki_paged))]
+fn fingerprint_bridge(
+    exchange: &mut Exchange<'_>,
+    layout: Layout,
+    powers: &Powers,
+    claim: &Claim<'_>,
+    witness: Option<&Packed>,
+) -> Option<Vec<Vec<Factor>>> {
+    let (terms, target) = pallas_bridge(layout, claim);
+    let quotient = if let Some(w) = witness {
+        let mut sum = prime_fingerprints::Sum::default();
+        for &(bit, coefficient) in &terms {
+            if w.bit(bit) {
+                sum.add(coefficient);
+            }
+        }
+        Some((w, sum.quotient(target, terms.len() as u64)?))
+    } else {
+        None
+    };
+    let pad = layout.quotient_start();
+    // Both the columns and this masked quotient are bound before sampling
+    // the primes. A false equality has a single fixed integer residual.
+    let announced = masked_quotient(exchange, pad, quotient)?;
+    let modulus = Canonical::modulus();
+    prime_fingerprints::sample(&mut exchange.transcript)
+        .into_iter()
+        .enumerate()
+        .map(|(i, prime)| {
+            let q = u128::from(prime.modulus);
+            let p = u128::from(prime.residue(modulus));
+            let rhs = ((u128::from(prime.residue(target)) + p * u128::from(announced)) % q) as u64;
+            let mut residues: Vec<_> = terms
+                .iter()
+                .map(|&(bit, value)| (bit, prime.residue(value)))
+                .collect();
+            for j in 0..QUOTIENT_BITS {
+                let residue = (p << j) % q;
+                let coefficient = if (announced >> j) & 1 == 0 {
+                    (q - residue) % q
+                } else {
+                    residue
+                };
+                residues.push((pad + j, coefficient as u64));
+            }
+            congruence(
+                exchange,
+                powers,
+                &residues,
+                rhs,
+                prime.modulus,
+                pad + 64 * (1 + i),
+                witness,
+            )
+        })
+        .collect()
+}
+
+/// The same bridge on a paged device, which walks the terms again for each check and takes
+/// no branch on a witness bit.
+#[cfg(hinoki_paged)]
 fn fingerprint_bridge(
     exchange: &mut Exchange<'_>,
     layout: Layout,
@@ -405,9 +549,8 @@ fn fingerprint_bridge(
                 });
                 for j in 0..QUOTIENT_BITS {
                     let residue = (p << j) % q;
-                    // Ledger: both computed and one kept, so the announced quotient, which
-                    // differs from proof to proof, does not move the accesses a memory trace
-                    // sees.
+                    // Both computed and one kept, so the announced quotient, which differs
+                    // from proof to proof, does not move the accesses a memory trace sees.
                     let keep = 0u128.wrapping_sub(u128::from((announced >> j) & 1));
                     let coefficient = (residue & keep) | (((q - residue) % q) & !keep);
                     visit(pad + j, coefficient as u64);
@@ -427,9 +570,75 @@ fn fingerprint_bridge(
         .collect()
 }
 
+#[cfg(not(hinoki_paged))]
+struct Fp64Equation {
+    target: Fq2,
+    terms: [Vec<(usize, u64)>; COORDINATES],
+}
+
+#[cfg(not(hinoki_paged))]
+impl Fp64Equation {
+    fn append(&mut self, bit: usize, width: usize, mut weight: Fq2, complemented: u128) {
+        for offset in 0..width {
+            let signed = if (complemented >> offset) & 1 == 0 {
+                weight
+            } else {
+                Fq2::ZERO - weight
+            };
+            for (terms, coefficient) in self.terms.iter_mut().zip(signed.coordinates()) {
+                if coefficient != 0 {
+                    terms.push((bit + offset, coefficient as u64));
+                }
+            }
+            weight = weight.double();
+        }
+    }
+}
+
+#[cfg(not(hinoki_paged))]
+fn fp64_equation(layout: Layout, claim: &Claim<'_>, announced: &[u128]) -> Fp64Equation {
+    let u = Fq2::from_coordinates([0, 1]);
+    let columns = layout.active_columns;
+    let mut equation = Fp64Equation {
+        target: claim.terminal,
+        terms: Default::default(),
+    };
+    for (i, &masked) in announced.iter().enumerate() {
+        let col = claim.columns[i % columns];
+        let weight = if i < columns { col } else { col * u };
+        equation.target = equation.target - weight.scale(masked);
+        equation.append(
+            layout.first_bit + WORD_BITS * i,
+            layout.fold_bits(),
+            weight,
+            masked,
+        );
+    }
+    for (i, &weight) in claim.round_weights.iter().enumerate() {
+        let start = layout.round_start() + WORD_BITS * i;
+        equation.append(start, 64, weight, 0);
+        equation.append(start + 64, 64, weight * u, 0);
+    }
+    for (i, (&weight, &masked)) in claim
+        .bridge_weights
+        .iter()
+        .zip(claim.announced_columns)
+        .enumerate()
+    {
+        equation.append(
+            layout.column_start() + 64 * i,
+            layout.column_bits,
+            weight,
+            masked.into(),
+        );
+    }
+    equation
+}
+
 /// The fp64 equation's terms, each a bit and its weight, passed to `visit` in order, and the
 /// equation's target. A coordinate's congruence takes the terms whose weight has that
-/// coordinate. Ledger: nothing is kept, see [`congruence`].
+/// coordinate. On a paged device, where nothing is kept: see [`congruence`].
+#[cfg(hinoki_paged)]
 #[inline(never)]
 fn fp64_equation(
     layout: Layout,
@@ -551,32 +760,57 @@ pub(super) fn reduce(
     #[cfg(feature = "std")]
     let folded = Instant::now();
     let mut checks = fingerprint_bridge(exchange, layout, powers, claim, padded)?;
-    let mut counts = [0; COORDINATES];
-    let target = fp64_equation(layout, claim, &announced, &mut |_, weight| {
-        for (count, coefficient) in counts.iter_mut().zip(weight.coordinates()) {
-            *count += usize::from(coefficient != 0);
-        }
-    });
-    for (i, target) in target.coordinates().into_iter().enumerate() {
+    #[cfg(not(hinoki_paged))]
+    let equation = fp64_equation(layout, claim, &announced);
+    #[cfg(not(hinoki_paged))]
+    for (i, (terms, target)) in equation
+        .terms
+        .iter()
+        .zip(equation.target.coordinates())
+        .enumerate()
+    {
         let start = layout.quotient_start() + 64 * (1 + prime_fingerprints::COUNT + i);
-        let mut terms = |visit: &mut dyn FnMut(usize, u64)| {
-            fp64_equation(layout, claim, &announced, &mut |bit, weight| {
-                let coefficient = weight.coordinates()[i];
-                if coefficient != 0 {
-                    visit(bit, coefficient as u64);
-                }
-            });
-        };
         checks.push(congruence(
             exchange,
             powers,
-            counts[i],
-            &mut terms,
+            terms,
             target as u64,
             MODULUS,
             start,
             padded,
         )?);
+    }
+    #[cfg(not(hinoki_paged))]
+    drop(equation);
+    #[cfg(hinoki_paged)]
+    {
+        let mut counts = [0; COORDINATES];
+        let target = fp64_equation(layout, claim, &announced, &mut |_, weight| {
+            for (count, coefficient) in counts.iter_mut().zip(weight.coordinates()) {
+                *count += usize::from(coefficient != 0);
+            }
+        });
+        for (i, target) in target.coordinates().into_iter().enumerate() {
+            let start = layout.quotient_start() + 64 * (1 + prime_fingerprints::COUNT + i);
+            let mut terms = |visit: &mut dyn FnMut(usize, u64)| {
+                fp64_equation(layout, claim, &announced, &mut |bit, weight| {
+                    let coefficient = weight.coordinates()[i];
+                    if coefficient != 0 {
+                        visit(bit, coefficient as u64);
+                    }
+                });
+            };
+            checks.push(congruence(
+                exchange,
+                powers,
+                counts[i],
+                &mut terms,
+                target as u64,
+                MODULUS,
+                start,
+                padded,
+            )?);
+        }
     }
     // The third data lane has unit images. Use five of its columns for
     // the congruences, with both branches available for long checks.
@@ -639,12 +873,20 @@ pub(super) fn reduce(
                 // for each of its lower levels, and each walk is a pass over paged memory,
                 // where storing the levels is one pass and two page writes for each page
                 // of leaves.
-                if lowmem && !cfg!(hinoki_paged) {
+                if cfg!(hinoki_paged) {
+                    return gkr::AuxiliaryTree::stored(tree.lane, tree.factors.len(), |i| {
+                        tree.factors[i].value(p.padded) + F::ONE
+                    });
+                }
+                if lowmem {
                     return gkr::AuxiliaryTree::lazy(tree.lane, tree.factors.len(), &*sources[i]);
                 }
-                gkr::AuxiliaryTree::new(tree.lane, tree.factors.len(), |i| {
-                    tree.factors[i].value(p.padded) + F::ONE
-                })
+                let leaves = tree
+                    .factors
+                    .iter()
+                    .map(|&factor| factor.value(p.padded))
+                    .collect();
+                gkr::AuxiliaryTree::new(tree.lane, leaves)
             })
             .collect();
         (p.data, trees)
@@ -772,12 +1014,7 @@ mod tests {
         let factors = congruence(
             &mut exchange,
             &POWERS,
-            terms.len(),
-            &mut |visit| {
-                terms
-                    .iter()
-                    .for_each(|&(bit, coefficient)| visit(bit, coefficient))
-            },
+            &terms,
             3,
             MODULUS,
             pad_address,
@@ -824,12 +1061,16 @@ impl Factor {
 
     fn value(self, witness: &Packed) -> F {
         let coefficient = F::from_bytes(self.coefficient);
-        match self.address {
-            // Ledger: the coefficient kept or cleared under a mask, with no branch on the bit.
-            Some(bit) => {
+        if cfg!(hinoki_paged) {
+            // The coefficient kept or cleared under a mask, with no branch on the bit.
+            if let Some(bit) = self.address {
                 let bit = u128::from(witness.bit((bit.get() - 1) as usize));
-                F::ONE + F::from_bits(coefficient.bits() & 0u128.wrapping_sub(bit))
+                return F::ONE + F::from_bits(coefficient.bits() & 0u128.wrapping_sub(bit));
             }
+        }
+        match self.address {
+            Some(bit) if witness.bit((bit.get() - 1) as usize) => F::ONE + coefficient,
+            Some(_) => F::ONE,
             None => coefficient,
         }
     }

@@ -134,7 +134,7 @@ impl core::fmt::Debug for CompactBinary {
     }
 }
 
-// Ledger: the walks read the schedule as a stream of whole steps that the host expanded
+// A paged device's walks read the schedule as a stream of whole steps that the host expanded
 // beforehand (see `CompactBinary::expand`), and hold one step at a time. Decoding a chunk needs
 // 40 to 100 KB for its steps and wires, which a device that pages its memory out would write
 // to its host and read back for each of the three walks.
@@ -199,6 +199,7 @@ struct StepStream {
 
 #[cfg(hinoki_paged)]
 impl StepStream {
+    /// The stream of the schedule the device's host holds, from its first step.
     fn new() -> Self {
         let device = super::paged();
         Self {
@@ -217,6 +218,7 @@ impl StepStream {
         }
     }
 
+    /// The stream's next byte, from the host when the buffer is used up.
     fn byte(&mut self) -> u8 {
         if self.at == self.buffer.len() {
             let len = STREAM_BUFFER.min(self.len - self.offset);
@@ -229,6 +231,7 @@ impl StepStream {
         self.buffer[self.at - 1]
     }
 
+    /// The stream's next varint: seven bits a byte, the low ones first.
     fn varint(&mut self) -> u64 {
         let mut value = 0;
         let mut shift = 0;

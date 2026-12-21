@@ -740,10 +740,17 @@ fn propagate_narrow_words(gates: &[(usize, Expr)], widths: &mut [u8]) {
     }
 }
 
-/// The bit length of `value`.
-///
-/// Ledger: every byte is read, so the time does not follow the length of a witness value. The
-/// original stopped at the highest nonzero byte.
+#[cfg(not(hinoki_paged))]
+pub fn bits(value: Fp) -> u8 {
+    let repr = value.to_repr();
+    repr.iter().rposition(|&byte| byte != 0).map_or(0, |i| {
+        (8 * i + (8 - repr[i].leading_zeros() as usize)) as u8
+    })
+}
+
+/// The bit length of `value`, with every byte read, so that the time does not follow the
+/// length of a witness value.
+#[cfg(hinoki_paged)]
 pub fn bits(value: Fp) -> u8 {
     let mut bits = 0;
     for (i, byte) in value.to_repr().into_iter().enumerate() {

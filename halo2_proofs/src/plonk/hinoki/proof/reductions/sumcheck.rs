@@ -249,12 +249,12 @@ pub(in crate::plonk::hinoki::proof) fn fold_dot_round<S: SumcheckField>(
     [constant, quadratic]
 }
 
-/// The dot product sumcheck of two tables. `coefficients` is [`dot_round`] of them, which
-/// the caller may have from building them.
+/// The dot product sumcheck of two tables. A paged device passes `coefficients`,
+/// [`dot_round`] of the tables, which it has from building them.
 pub(in crate::plonk::hinoki::proof) fn prove_dot_with<S: SumcheckField>(
     mut left: Vec<S>,
     mut right: Vec<S>,
-    mut coefficients: [S; 2],
+    #[cfg(hinoki_paged)] mut coefficients: [S; 2],
     mut claim: S,
     transcript: &mut Blake3Transcript,
     mut message: impl FnMut(usize, [S; 2]) -> [S; 2],
@@ -262,6 +262,8 @@ pub(in crate::plonk::hinoki::proof) fn prove_dot_with<S: SumcheckField>(
     let mut rounds = Vec::new();
     let mut point = Vec::new();
     let serial = crate::multicore::current_num_threads() == 1;
+    #[cfg(not(hinoki_paged))]
+    let mut coefficients = dot_round(&left, &right);
     while left.len() > 1 {
         let (round, at) = prove_round(message(rounds.len(), coefficients), transcript);
         claim = eval_round(claim, coefficients, at);
@@ -328,14 +330,7 @@ mod tests {
     fn dot_sumcheck_accepts_only_a_zero_claim_for_empty_tables() {
         let prove = |claim| {
             let mut transcript = Blake3Transcript::with_domain("empty dot sumcheck test");
-            prove_dot_with(
-                vec![],
-                vec![],
-                dot_round(&[], &[]),
-                claim,
-                &mut transcript,
-                |_, message| message,
-            )
+            prove_dot_with(vec![], vec![], claim, &mut transcript, |_, message| message)
         };
         let (rounds, point, terminal) = prove(Fp::ZERO).unwrap();
         assert!(rounds.is_empty() && point.is_empty());

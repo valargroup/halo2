@@ -31,12 +31,19 @@ pub(super) fn factored_folds(
     for row in 0..shape.rows() {
         let weight = (low[row & (low.len() - 1)] * high[row >> split]).coordinates();
         for (column, sum) in sums.iter_mut().enumerate() {
-            // Ledger: added under a mask, with no branch on the witness bit, which would show
-            // in the pages a device asks its host for.
-            let bit = (witness.words[column * words + row / 64] >> (row % 64)) & 1;
-            let mask = 0u128.wrapping_sub(u128::from(bit));
-            sum[0] += weight[0] & mask;
-            sum[1] += weight[1] & mask;
+            if cfg!(hinoki_paged) {
+                // Added under a mask, with no branch on the witness bit, which would show
+                // in the pages a device asks its host for.
+                let bit = (witness.words[column * words + row / 64] >> (row % 64)) & 1;
+                let mask = 0u128.wrapping_sub(u128::from(bit));
+                sum[0] += weight[0] & mask;
+                sum[1] += weight[1] & mask;
+                continue;
+            }
+            if (witness.words[column * words + row / 64] >> (row % 64)) & 1 != 0 {
+                sum[0] += weight[0];
+                sum[1] += weight[1];
+            }
         }
     }
     sums

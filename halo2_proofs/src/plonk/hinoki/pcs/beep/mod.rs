@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 #[cfg(feature = "std")]
 use rand::{rngs::SysRng, TryRng};
 
-use super::commitment::{self, BasisWalk, Code, Hash, NovelBasis, Oracle};
+#[cfg(hinoki_paged)]
+use super::commitment::BasisWalk;
+use super::commitment::{self, Code, Hash, NovelBasis, Oracle};
 use crate::plonk::hinoki::{
     binary_field::{dot, equality_table, interpolate, ProductSum, F128 as F},
     transcript::Blake3Transcript,
@@ -250,6 +252,21 @@ impl Policy {
         challenger.absorb_slice(seed);
     }
 
+    #[cfg(not(hinoki_paged))]
+    fn binding_weights(&self, root: Hash, basis: &NovelBasis, seed: &Hash) -> Vec<Vec<F>> {
+        let mut challenger = Blake3Transcript::with_domain("Halo2 BEEP witness binding v1");
+        self.bind_policy(&mut challenger, root, seed);
+        challenger
+            .fields(BINDING_SAMPLES)
+            .into_iter()
+            .map(|z| {
+                interleaved_evaluation_weights(basis, self.packed_log, self.levels[0].lanes_log, z)
+            })
+            .collect()
+    }
+
+    /// The same weights on a paged device, as rows read in order: see [`Row`].
+    #[cfg(hinoki_paged)]
     fn binding_weights(&self, root: Hash, basis: &NovelBasis, seed: &Hash) -> Vec<Row> {
         let mut challenger = Blake3Transcript::with_domain("Halo2 BEEP witness binding v1");
         self.bind_policy(&mut challenger, root, seed);
@@ -262,6 +279,19 @@ impl Policy {
 
     /// Openings must authenticate these samples. Absorb them before the
     /// first circuit challenge so that the circuit uses one list candidate.
+    #[cfg(not(hinoki_paged))]
+    pub(super) fn bind(&self, root: Hash, message: &[F], mixer_seed: Hash) -> Binding {
+        let weights = self.binding_weights(root, &NovelBasis::new(self.packed_log), &mixer_seed);
+        let mut values = [0; BINDING_BYTES];
+        for (dst, row) in values.chunks_exact_mut(16).zip(weights) {
+            dst.copy_from_slice(&dot(message, &row).to_bytes());
+        }
+        Binding { mixer_seed, values }
+    }
+
+    /// Openings must authenticate these samples. Absorb them before the
+    /// first circuit challenge so that the circuit uses one list candidate.
+    #[cfg(hinoki_paged)]
     pub(super) fn bind(&self, root: Hash, message: &[F], mixer_seed: Hash) -> Binding {
         let mut rows = self.binding_weights(root, &NovelBasis::new(self.packed_log), &mixer_seed);
         let mut values = [0; BINDING_BYTES];
@@ -473,10 +503,36 @@ pub(super) fn random_fields(count: usize) -> Option<Vec<F>> {
     Some((0..count).map(|_| random_field(&mut stream)).collect())
 }
 
-/// One row of weights over a message, in order.
-///
-/// Ledger: each weight is worked out when it is read. The original built every row as a table
-/// the size of the message, which a device pages out as it is built and back in for each use.
+/// Evaluate sum_l z^l P_l(z^lanes), where P_l is the code's lane polynomial.
+/// The terms from distinct lanes have distinct degrees modulo the lane count,
+/// so a nonzero message gives a nonzero polynomial of degree below 2^log.
+/// Each evaluation reads one point per lane polynomial.
+#[cfg(not(hinoki_paged))]
+fn interleaved_evaluation_weights(
+    basis: &NovelBasis,
+    log: usize,
+    lanes_log: usize,
+    z: F,
+) -> Vec<F> {
+    let lanes = 1 << lanes_log;
+    let lane_point = (0..lanes_log).fold(z, |value, _| value * value);
+    let mut powers = Vec::with_capacity(lanes);
+    let mut power = F::ONE;
+    for _ in 0..lanes {
+        powers.push(power);
+        power *= z;
+    }
+    basis
+        .at(log - lanes_log, lane_point)
+        .into_iter()
+        .flat_map(|weight| powers.iter().map(move |&power| weight * power))
+        .collect()
+}
+
+/// One row of weights over a message, in order, on a paged device. Each weight is worked out
+/// when it is read. A row built as a table the size of the message is paged out as it is built
+/// and back in for each use.
+#[cfg(hinoki_paged)]
 struct Row {
     walk: BasisWalk,
     /// The powers each of the walk's weights is multiplied by in turn, if any.
@@ -485,6 +541,7 @@ struct Row {
     weight: F,
 }
 
+#[cfg(hinoki_paged)]
 impl Row {
     /// [`NovelBasis::at`] for `z`.
     fn basis(basis: &NovelBasis, log: usize, z: F) -> Self {
@@ -518,6 +575,7 @@ impl Row {
     }
 }
 
+#[cfg(hinoki_paged)]
 impl Iterator for Row {
     type Item = F;
 
@@ -535,11 +593,13 @@ impl Iterator for Row {
 }
 
 /// The dot product of `message` with [`NovelBasis::at`] for `z`.
+#[cfg(hinoki_paged)]
 fn evaluate(basis: &NovelBasis, log: usize, message: &[F], z: F) -> F {
     dots(message, &mut [Row::basis(basis, log, z)])[0]
 }
 
 /// The dot product of `message` with each of `rows`, in one pass over the message.
+#[cfg(hinoki_paged)]
 fn dots(message: &[F], rows: &mut [Row]) -> Vec<F> {
     let mut sums: Vec<_> = rows.iter().map(|_| ProductSum::default()).collect();
     for &value in message {
@@ -722,8 +782,24 @@ impl<'a> Transcript<'a> {
     }
 }
 
+#[cfg(not(hinoki_paged))]
+fn batch_weights(weights: &mut [F], gamma: &[F], rows: &[Vec<F>]) {
+    let (&weight, coefficients) = gamma.split_first().unwrap();
+    assert_eq!(coefficients.len(), rows.len());
+    debug_assert!(rows.iter().all(|row| row.len() == weights.len()));
+    for (i, entry) in weights.iter_mut().enumerate() {
+        let mut sum = ProductSum::default();
+        sum.add(weight, *entry);
+        for (&coefficient, row) in coefficients.iter().zip(rows) {
+            sum.add(coefficient, row[i]);
+        }
+        *entry = sum.sum();
+    }
+}
+
 /// Scale `weights` by the first of `gamma` and add each of `rows` scaled by one of the rest.
 /// With `fold`, the weights are first bound at it, as by [`bind_low`], in the same pass.
+#[cfg(hinoki_paged)]
 fn batch_weights(weights: &mut Vec<F>, fold: Option<F>, gamma: &[F], rows: &mut [Row]) {
     let (&weight, coefficients) = gamma.split_first().unwrap();
     assert_eq!(coefficients.len(), rows.len());
@@ -755,9 +831,9 @@ fn bind_low(values: &mut Vec<F>, x: F) {
 }
 
 struct Witness<'a> {
-    /// The committed message, until the first fold binds it into `message`.
-    ///
-    /// Ledger: read where it is. A copy to bind in place is one more pass over it.
+    /// The committed message, until the first fold binds it into `message`. A paged device
+    /// reads it where it is: a copy to bind in place is one more pass over it.
+    #[cfg(hinoki_paged)]
     committed: Option<&'a [F]>,
     message: Vec<F>,
     initial: &'a Oracle,
@@ -769,11 +845,14 @@ impl Witness<'_> {
         self.switched.as_ref().unwrap_or(self.initial)
     }
 
+    /// The message as it stands.
+    #[cfg(hinoki_paged)]
     fn message(&self) -> &[F] {
         self.committed.unwrap_or(&self.message)
     }
 
     /// [`bind_low`] on the message.
+    #[cfg(hinoki_paged)]
     fn bind(&mut self, x: F) {
         match self.committed.take() {
             Some(committed) => {
@@ -795,6 +874,221 @@ pub(super) struct PackedClaim<'a> {
     pub target: F,
 }
 
+#[cfg(not(hinoki_paged))]
+fn prove_or_verify(
+    policy: &Policy,
+    statement: PackedClaim<'_>,
+    transcript: &mut Transcript<'_>,
+    mut witness: Option<Witness<'_>>,
+) -> Option<()> {
+    let PackedClaim {
+        mut root,
+        binding,
+        context,
+        mut weights,
+        target,
+    } = statement;
+    weights = policy
+        .mask_layout()
+        .extend_weights(&weights, &binding.mixer_seed)?;
+    if weights.len() != 1 << policy.packed_log {
+        return None;
+    }
+    let basis = NovelBasis::new(policy.packed_log);
+    let mut log = policy.packed_log;
+    let mut params = policy.params(0, log);
+    let initial = policy.security(&params, 0);
+    policy.bind_policy(&mut transcript.challenger, root, &binding.mixer_seed);
+    transcript.challenger.absorb_slice(&binding.values);
+    transcript.challenger.absorb_slice(&context);
+    for &weight in &weights {
+        transcript.challenger.absorb_slice(&weight.to_bytes());
+    }
+    transcript.challenger.absorb_slice(&target.to_bytes());
+    let pins = policy.binding_weights(root, &basis, &binding.mixer_seed);
+    let pin_claims: Vec<_> = binding
+        .values
+        .chunks_exact(16)
+        .map(|chunk| F::from_bytes(chunk.try_into().unwrap()))
+        .collect();
+    transcript.work(initial.batch_work, Work::Batch)?;
+    let gamma = transcript.points(pins.len() + 1);
+    let mut claim = gamma[0] * target + dot(&gamma[1..], &pin_claims);
+    batch_weights(&mut weights, &gamma, &pins);
+
+    for (level, geometry) in policy.levels.iter().enumerate() {
+        let security = policy.security(&params, level);
+        let mut fold_point = Vec::with_capacity(geometry.lanes_log);
+        for fold in 0..geometry.lanes_log {
+            log -= 1;
+            let initial_fold = level == 0 && fold == 0;
+            let deep_weights: Vec<_> = transcript
+                .points(security.fold_samples(log))
+                .into_iter()
+                .map(|z| {
+                    if initial_fold {
+                        interleaved_evaluation_weights(&basis, log, geometry.lanes_log - 1, z)
+                    } else {
+                        basis.at(log, z)
+                    }
+                })
+                .collect();
+            let deep_evaluations = transcript.fields(2 * deep_weights.len(), || {
+                let message = &witness.as_ref().unwrap().message;
+                deep_weights
+                    .iter()
+                    .flat_map(|weights_at_point| {
+                        let mut sums: [ProductSum; 2] = Default::default();
+                        for (pair, &b) in message.chunks_exact(2).zip(weights_at_point) {
+                            sums[0].add(pair[0], b);
+                            sums[1].add(pair[1], b);
+                        }
+                        sums.map(ProductSum::sum)
+                    })
+                    .collect()
+            })?;
+            let polynomial = transcript.fields(2, || {
+                let message = &witness.as_ref().unwrap().message;
+                let mut coefficients: [ProductSum; 2] = Default::default();
+                for (f, w) in message.chunks_exact(2).zip(weights.chunks_exact(2)) {
+                    coefficients[0].add(f[0], w[0]);
+                    coefficients[1].add(f[1] + f[0], w[1] + w[0]);
+                }
+                coefficients.map(ProductSum::sum).to_vec()
+            })?;
+            transcript.work(security.fold_work, Work::Fold)?;
+            let x = transcript.challenger.field();
+            if initial_fold && x == F::ZERO {
+                return None;
+            }
+            fold_point.push(x);
+            // The constant term and quadratic coefficient determine the
+            // linear term through h(0) + h(1) = claim.
+            claim = polynomial[0] + x * (claim + (x + F::ONE) * polynomial[1]);
+            bind_low(&mut weights, x);
+            if let Some(state) = &mut witness {
+                bind_low(&mut state.message, x);
+            }
+
+            transcript.work(security.batch_work, Work::Batch)?;
+            let gamma = transcript.points(deep_weights.len() + 1);
+            claim *= gamma[0];
+            for (pair, &coeff) in deep_evaluations.chunks_exact(2).zip(&gamma[1..]) {
+                claim += coeff * interpolate(pair[0], pair[1], x);
+            }
+            batch_weights(&mut weights, &gamma, &deep_weights);
+        }
+
+        let (next, final_message) = if level + 1 == policy.levels.len() {
+            let message =
+                transcript.fields(1 << log, || witness.as_ref().unwrap().message.clone())?;
+            if dot(&weights, &message) != claim {
+                return None;
+            }
+            (None, Some(message))
+        } else {
+            let new_params = policy.params(level + 1, log);
+            let new_security = policy.security(&new_params, level + 1);
+            let new_oracle = match &witness {
+                Some(state) => Some(commit(new_params, &state.message)?),
+                None => None,
+            };
+            let new_root = transcript.hashes(1, || vec![new_oracle.as_ref().unwrap().root()])?[0];
+            let pins: Vec<_> = transcript
+                .points(new_security.binding_samples(log))
+                .into_iter()
+                .map(|z| basis.at(log, z))
+                .collect();
+            let pin_claims = transcript.fields(pins.len(), || {
+                let message = &witness.as_ref().unwrap().message;
+                pins.iter().map(|row| dot(message, row)).collect()
+            })?;
+            (
+                Some((
+                    new_params,
+                    new_security,
+                    new_root,
+                    new_oracle,
+                    pins,
+                    pin_claims,
+                )),
+                None,
+            )
+        };
+
+        transcript.work(policy.query_work, Work::Query)?;
+        let indices = transcript.positions(security.queries, security.positions);
+        let width = params.lanes();
+        let fold_basis = equality_table(&fold_point);
+        let query_values = || witness.as_ref().unwrap().oracle().rows(&indices);
+        let opened = if let Some(message) = &final_message {
+            transcript.final_rows(security.queries, &fold_basis, query_values, |j| {
+                dot(message, &basis.at(log, F::from_bits(indices[j] as u128)))
+            })?
+        } else {
+            transcript.fields(security.queries * width, query_values)?
+        };
+        let hash_count = commitment::sibling_count(&indices, security.positions);
+        let siblings = transcript.hashes(hash_count, || {
+            witness.as_ref().unwrap().oracle().open(&indices)
+        })?;
+        let salts = transcript.hashes(indices.len(), || {
+            witness.as_ref().unwrap().oracle().salts(&indices)
+        })?;
+        let leaf_hashes: Vec<_> = opened
+            .chunks_exact(width)
+            .zip(&salts)
+            .map(|(row, salt)| commitment::hash_salted_leaf(row, salt))
+            .collect();
+        if !commitment::verify(root, security.positions, &indices, &leaf_hashes, &siblings) {
+            return None;
+        }
+        if final_message.is_some() && witness.is_none() {
+            // The reconstructed lanes already enforce the fold relation.
+            return Some(());
+        }
+        let folded_queries: Vec<_> = opened
+            .chunks_exact(width)
+            .map(|row| dot(row, &fold_basis))
+            .collect();
+        if let Some(message) = final_message {
+            return indices
+                .iter()
+                .zip(folded_queries)
+                .all(|(&i, expected)| {
+                    dot(&message, &basis.at(log, F::from_bits(i as u128))) == expected
+                })
+                .then_some(());
+        }
+        let (new_params, new_security, new_root, new_oracle, pins, pin_claims) = next?;
+        transcript.work(new_security.batch_work, Work::Batch)?;
+        let gamma = transcript.points(1 + pin_claims.len() + indices.len());
+        let (pin_coefficients, query_coefficients) = gamma[1..].split_at(pin_claims.len());
+        claim = gamma[0] * claim
+            + dot(pin_coefficients, &pin_claims)
+            + dot(query_coefficients, &folded_queries);
+        batch_weights(&mut weights, &gamma[..1 + pins.len()], &pins);
+        for (&coeff, i) in query_coefficients.iter().zip(indices) {
+            for (weight, value) in
+                weights
+                    .iter_mut()
+                    .zip(basis.scaled_at(log, F::from_bits(i as u128), coeff))
+            {
+                *weight += value;
+            }
+        }
+        params = new_params;
+        root = new_root;
+        if let Some(state) = &mut witness {
+            state.switched = Some(new_oracle?);
+        }
+    }
+    None
+}
+
+/// The same protocol on a paged device, which works each row of weights out as it reads it
+/// and shares passes over the message: see [`Row`].
+#[cfg(hinoki_paged)]
 fn prove_or_verify(
     policy: &Policy,
     statement: PackedClaim<'_>,
@@ -855,8 +1149,8 @@ fn prove_or_verify(
                     })
                     .collect()
             };
-            // Ledger: the polynomial comes from the pass that gives the evaluations, where
-            // the original read the message once for each point and once more for this.
+            // The polynomial comes from the pass that gives the evaluations, where a pass
+            // for each point and one more for this would each read the message again.
             let mut coefficients: [ProductSum; 2] = Default::default();
             let deep_evaluations = transcript.fields(2 * deep_points.len(), || {
                 let message = witness.as_ref().unwrap().message();
@@ -1014,7 +1308,11 @@ pub(super) fn prove(
         .is_some()
         .then(Instant::now);
     let witness = Witness {
+        #[cfg(not(hinoki_paged))]
+        message: message.to_vec(),
+        #[cfg(hinoki_paged)]
         committed: Some(message),
+        #[cfg(hinoki_paged)]
         message: Vec::new(),
         initial: oracle,
         switched: None,

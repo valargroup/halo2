@@ -22,7 +22,7 @@ impl Blake3Transcript {
     }
 
     pub(super) fn absorb_slice(&mut self, message: &[u8]) {
-        // Ledger: a test build draws the same challenges whatever the prover sends, so that two
+        // A test build draws the same challenges whatever the prover sends, so that two
         // runs can be compared for what the witness alone changes. Its proofs are not valid.
         #[cfg(hinoki_fixed_challenges)]
         let message = &alloc::vec![0; message.len()][..];

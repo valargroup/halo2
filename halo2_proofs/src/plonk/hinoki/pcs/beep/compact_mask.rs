@@ -10,7 +10,11 @@
 //! pad of every lane. A data word alone in its block would rest on a single
 //! pad, so the words below the first data word in its block are mixed too.
 
-use super::{random_field, random_stream, Hash, F};
+#[cfg(not(hinoki_paged))]
+use super::random_fields;
+#[cfg(hinoki_paged)]
+use super::{random_field, random_stream};
+use super::{Hash, F};
 use crate::plonk::hinoki::zeros;
 use alloc::vec::Vec;
 
@@ -25,6 +29,7 @@ pub(super) struct Layout {
 impl Layout {
     /// Select distinct pads within each lane and exclude pads in that lane.
     /// Mixing starts at the block boundary at or below the first data word.
+    #[cfg(not(hinoki_paged))]
     fn visit(&self, seed: &Hash, mut mix: impl FnMut(usize, usize, F)) -> Option<()> {
         let start = self.words.checked_sub(self.active)?;
         let first_block = start - start % self.final_lanes;
@@ -34,10 +39,46 @@ impl Layout {
         let mut hash = blake3::Hasher::new_derive_key("Halo2 BEEP compact mixer v1");
         hash.update(seed);
         let mut stream = hash.finalize_xof();
-        // Ledger: the pads a lane may still use are the ones outside it, in order, with the
-        // few that a draw has moved listed in `moved`. The original wrote all of them out as
-        // a list for every lane, 8 KB that a device's page cache had to hold beside the
-        // message while the draws swapped entries of it at random.
+        let mut available = Vec::with_capacity(PAD_WORDS);
+        for lane in 0..self.final_lanes {
+            available.clear();
+            available.extend((0..PAD_WORDS).filter(|i| i % self.final_lanes != lane));
+            let first = first_block + lane;
+            for (i, pos) in (first..self.words).step_by(self.final_lanes).enumerate() {
+                let remaining = available.len().checked_sub(i).filter(|&n| n > 0)?;
+                let mut bytes = [0; 8];
+                stream.fill(&mut bytes);
+                let j = i + (u64::from_le_bytes(bytes) % remaining as u64) as usize;
+                available.swap(i, j);
+                let scale = loop {
+                    let mut bytes = [0; size_of::<F>()];
+                    stream.fill(&mut bytes);
+                    let scale = F::from_bytes(bytes);
+                    if scale != F::ZERO {
+                        break scale;
+                    }
+                };
+                mix(pos, available[i], scale);
+            }
+        }
+        Some(())
+    }
+
+    /// The same walk on a paged device, with the same draws. Writing out every lane's pads as
+    /// a list is 8 KB that the device's page cache has to hold beside the message while the
+    /// draws swap entries of it at random.
+    #[cfg(hinoki_paged)]
+    fn visit(&self, seed: &Hash, mut mix: impl FnMut(usize, usize, F)) -> Option<()> {
+        let start = self.words.checked_sub(self.active)?;
+        let first_block = start - start % self.final_lanes;
+        if first_block < PAD_WORDS {
+            return None;
+        }
+        let mut hash = blake3::Hasher::new_derive_key("Halo2 BEEP compact mixer v1");
+        hash.update(seed);
+        let mut stream = hash.finalize_xof();
+        // The pads a lane may still use are the ones outside it, in order, with the few
+        // that a draw has moved listed in `moved`.
         let lanes = self.final_lanes;
         let mut moved: Vec<(usize, usize)> = Vec::new();
         for lane in 0..lanes {
@@ -87,6 +128,27 @@ impl Layout {
         Some(())
     }
 
+    #[cfg(not(hinoki_paged))]
+    pub(super) fn mask(&self, words: &[F], seed: &Hash) -> Option<Vec<F>> {
+        let (data, unused) = words.split_at_checked(self.active)?;
+        if unused.iter().any(|&word| word != F::ZERO) {
+            return None;
+        }
+        let mut message = random_fields(PAD_WORDS)?;
+        message.resize(self.words, F::ZERO);
+        let start = self.words - self.active;
+        self.visit(seed, |pos, pad, scale| {
+            // Words below `start` complete a block and hold no data.
+            let word = pos.checked_sub(start).map_or(F::ZERO, |i| data[i]);
+            message[pos] = word + scale * message[pad];
+        })?;
+        Some(message)
+    }
+
+    /// The same message on a paged device. The mixer picks pads at random from 32 KB of
+    /// them, more than the device's page cache holds, so reading one back from the message
+    /// is a page from the host nearly every time.
+    #[cfg(hinoki_paged)]
     pub(super) fn mask(&self, words: &[F], seed: &Hash) -> Option<Vec<F>> {
         let (data, unused) = words.split_at_checked(self.active)?;
         if unused.iter().any(|&word| word != F::ZERO) {
@@ -100,9 +162,7 @@ impl Layout {
         self.visit(seed, |pos, pad, scale| {
             // Words below `start` complete a block and hold no data.
             let word = pos.checked_sub(start).map_or(F::ZERO, |i| data[i]);
-            // Ledger: the pad is drawn from its place in the stream again. The mixer picks
-            // pads at random from 32 KB of them, more than a device's page cache holds, so
-            // reading one back was a page from the host nearly every time.
+            // The pad is drawn from its place in the stream again.
             pads.set_position((pad * size_of::<F>()) as u64);
             message[pos] = word + scale * random_field(&mut pads);
         })?;

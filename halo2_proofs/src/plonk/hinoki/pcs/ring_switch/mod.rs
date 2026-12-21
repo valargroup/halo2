@@ -265,13 +265,37 @@ fn bit_sumcheck_lowmem(
     };
 
     // Pass 1: M[b][c] = sum over blocks of W(block, b) * w(block, c).
-    //
-    // Ledger: summed straight into M, a whole row for each weight, in place of 128 KB of
-    // accumulators indexed by the witness pattern. A device that pages its memory out shows
-    // its host which pages it reads, so the witness must not choose them.
+    #[cfg(not(hinoki_paged))]
+    let mut low = vec![[F::ZERO; 256]; BLOCK];
+    #[cfg(not(hinoki_paged))]
+    let mut high = vec![[F::ZERO; 256]; BLOCK];
+    #[cfg(not(hinoki_paged))]
+    visit_all(&mut |address, weight| {
+        let b = address & (BLOCK - 1);
+        let bits = pattern(address);
+        low[b][bits & 0xff] += weight;
+        high[b][bits >> 8] += weight;
+    });
+    // On the heap, like `low` and `high`, to keep this frame small on a device.
+    let mut m = vec![[F::ZERO; BLOCK]; BLOCK];
+    #[cfg(not(hinoki_paged))]
+    for b in 0..BLOCK {
+        for byte in 0..256 {
+            for bit in set_bits(byte as u128) {
+                m[b][bit] += low[b][byte];
+                m[b][8 + bit] += high[b][byte];
+            }
+        }
+    }
+    #[cfg(not(hinoki_paged))]
+    drop((low, high));
+    // A paged device sums straight into M, a whole row for each weight, with no
+    // accumulators indexed by the witness pattern. It shows its host which pages it reads,
+    // so the witness must not choose them, and the accumulators are 128 KB.
+    #[cfg(hinoki_paged)]
     let select =
         |bit: usize, value: F| F::from_bits(value.bits() & 0u128.wrapping_sub(bit as u128));
-    let mut m = vec![[F::ZERO; BLOCK]; BLOCK];
+    #[cfg(hinoki_paged)]
     visit_all(&mut |address, weight| {
         let bits = pattern(address);
         for (c, entry) in m[address & (BLOCK - 1)].iter_mut().enumerate() {
@@ -315,6 +339,16 @@ fn bit_sumcheck_lowmem(
         folded[address >> rows_log].get_or_insert_with(|| zeros(shape.rows() / BLOCK))
             [row / BLOCK] += eq[row % BLOCK] * weight;
     });
+    #[cfg(not(hinoki_paged))]
+    let lookup = |offset: usize| -> Vec<F> {
+        (0..256)
+            .map(|byte: usize| {
+                set_bits(byte as u128).fold(F::ZERO, |sum, bit| sum + eq[offset + bit])
+            })
+            .collect()
+    };
+    #[cfg(not(hinoki_paged))]
+    let (low, high) = (lookup(0), lookup(8));
     let (mut weights_tables, mut witness_tables): (Vec<_>, Vec<_>) = folded
         .into_iter()
         .enumerate()
@@ -322,9 +356,16 @@ fn bit_sumcheck_lowmem(
             let table = table?;
             let values = (0..shape.rows() / BLOCK)
                 .map(|block| {
-                    // Ledger: summed bit by bit, not looked up by the pattern, as in pass 1.
                     let bits = pattern((column << rows_log) | (block * BLOCK));
-                    (0..BLOCK).fold(F::ZERO, |sum, c| sum + select(bits >> c & 1, eq[c]))
+                    #[cfg(not(hinoki_paged))]
+                    {
+                        low[bits & 0xff] + high[bits >> 8]
+                    }
+                    // Summed bit by bit, not looked up by the pattern, as in pass 1.
+                    #[cfg(hinoki_paged)]
+                    {
+                        (0..BLOCK).fold(F::ZERO, |sum, c| sum + select(bits >> c & 1, eq[c]))
+                    }
                 })
                 .collect::<Vec<_>>();
             Some(((column, table), values))
@@ -387,12 +428,19 @@ fn folded_rows_factored(shape: Shape, point: &[F], witness: &Packed) -> Vec<F> {
         .chunks_exact(words)
         .map(|column| {
             let mut sums = vec![F::ZERO; high.len()];
-            // Ledger: every row's weight is read, and masked by its witness bit. The original
-            // read the weights of the set bits only.
             for (i, &bits) in column.iter().enumerate() {
-                for bit in 0..64 {
+                if cfg!(hinoki_paged) {
+                    // Every row's weight is read, and masked by its witness bit.
+                    for bit in 0..64 {
+                        let row = i * 64 + bit;
+                        sums[row >> split] +=
+                            low[row & (low.len() - 1)].masked(bits >> bit & 1 != 0);
+                    }
+                    continue;
+                }
+                for bit in set_bits(u128::from(bits)) {
                     let row = i * 64 + bit;
-                    sums[row >> split] += low[row & (low.len() - 1)].masked(bits >> bit & 1 != 0);
+                    sums[row >> split] += low[row & (low.len() - 1)];
                 }
             }
             sums.iter()

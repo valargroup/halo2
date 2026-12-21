@@ -595,14 +595,55 @@ impl Exchange<'_> {
     }
 }
 
-/// A binary linear form over bit masks.
-///
-/// Ledger: summed coefficient by coefficient under a mask, where the original looked each mask
-/// byte up in a 4 KB table. Masks are often witness bits, and a device that pages its memory
-/// out shows its host which table pages it reads. The tables also never fit the page cache.
+/// Lookup tables for a binary linear form in groups of eight coefficients.
+#[cfg(not(hinoki_paged))]
+struct BitLinearMap(Vec<[F; 256]>);
+
+#[cfg(not(hinoki_paged))]
+impl BitLinearMap {
+    fn new(coefficients: &[F]) -> Self {
+        Self(
+            coefficients
+                .chunks(8)
+                .map(|bits| {
+                    let mut table = [F::ZERO; 256];
+                    for (i, &bit) in bits.iter().enumerate() {
+                        let n = 1 << i;
+                        for j in 0..n {
+                            table[j + n] = table[j] + bit;
+                        }
+                    }
+                    // The short final group has no coefficients for higher bits.
+                    for i in (1 << bits.len())..table.len() {
+                        table[i] = table[i % (1 << bits.len())];
+                    }
+                    table
+                })
+                .collect(),
+        )
+    }
+
+    fn at(&self, offset: usize, mask: &[u8]) -> F {
+        mask.iter()
+            .zip(&self.0[offset..])
+            .fold(F::ZERO, |sum, (&byte, table)| sum + table[byte as usize])
+    }
+
+    /// The table for the first eight coefficients.
+    fn first_table(mut self) -> [F; 256] {
+        self.0.remove(0)
+    }
+}
+
+/// A binary linear form over bit masks, summed coefficient by coefficient under a mask on a
+/// paged device. Masks are often witness bits, and the device shows its host which pages of
+/// a lookup table it reads. The tables also never fit its page cache.
+#[cfg(hinoki_paged)]
 struct BitLinearMap(Vec<F>);
 
+#[cfg(hinoki_paged)]
 impl BitLinearMap {
+    /// The form with these coefficients, one for each bit.
     fn new(coefficients: &[F]) -> Self {
         Self(coefficients.to_vec())
     }
@@ -618,8 +659,8 @@ impl BitLinearMap {
         F::from_bits(sum)
     }
 
-    /// The original's table for the first eight coefficients, which the dense prover indexes.
-    fn first_table(&self) -> [F; 256] {
+    /// The table for the first eight coefficients, which the dense prover indexes.
+    fn first_table(self) -> [F; 256] {
         let mut table = [F::ZERO; 256];
         for index in 0..256usize {
             table[index] = self.at(0, &[index as u8]);

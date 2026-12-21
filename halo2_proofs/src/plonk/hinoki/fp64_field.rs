@@ -84,7 +84,8 @@ impl Mul for Fq {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(in crate::plonk::hinoki) struct Fq2([Fq; 2]);
 
-// SAFETY: Ledger: two u64 residues, both zero for the field's zero.
+// SAFETY: two u64 residues, both zero for the field's zero.
+#[cfg(hinoki_paged)]
 #[allow(unsafe_code)]
 unsafe impl crate::plonk::hinoki::ZeroBytes for Fq2 {}
 

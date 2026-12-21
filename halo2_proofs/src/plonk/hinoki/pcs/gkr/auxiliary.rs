@@ -47,9 +47,15 @@ impl<'a> Tree<'a> {
         count: usize,
         leaves: &'a (dyn Fn(usize) -> F + Sync),
     ) -> Self {
-        // Ledger: every leaf is kept. The original dropped the unit leaves at the end, and a
-        // leaf is a unit when its witness bit is clear, so the tree's size, and with it the
-        // work and the memory touched, followed secret bits.
+        #[cfg(not(hinoki_paged))]
+        let len = (0..count)
+            .rev()
+            .find(|&i| leaves(i) != F::ONE)
+            .map_or(1, |i| i + 1);
+        // A paged device keeps every leaf. A leaf is a unit when its witness bit is clear,
+        // so dropping the unit leaves at the end makes the tree's size, and with it the work
+        // and the memory touched, follow secret bits.
+        #[cfg(hinoki_paged)]
         let len = count.max(1);
         let leaf = len.next_power_of_two().trailing_zeros() as usize;
         let lazy = Lazy { leaf, len, leaves };
@@ -73,17 +79,40 @@ impl<'a> Tree<'a> {
         }
     }
 
-    /// A tree over `count` leaves, where `leaf` gives a leaf's value plus one, which is how
-    /// every level is stored.
-    pub(in crate::plonk::hinoki::pcs) fn new(
+    pub(in crate::plonk::hinoki::pcs) fn new(lane: usize, mut leaves: Vec<F>) -> Self {
+        let len = leaves
+            .iter()
+            .rposition(|&v| v != F::ONE)
+            .map_or(1, |i| i + 1);
+        leaves.resize(len.next_power_of_two(), F::ONE);
+        let mut levels = vec![leaves];
+        while levels.last().unwrap().len() > 1 {
+            let layer = levels.last().unwrap();
+            let (lo, hi) = layer.split_at(layer.len() / 2);
+            levels.push(lo.iter().zip(hi).map(|(&lo, &hi)| lo * hi).collect());
+        }
+        levels.reverse();
+        for value in levels.iter_mut().flatten() {
+            *value += F::ONE;
+        }
+        Self {
+            lane,
+            levels,
+            lazy: None,
+        }
+    }
+
+    /// A tree over `count` leaves for a paged device, where `leaf` gives a leaf's value plus
+    /// one, which is how every level is stored.
+    pub(in crate::plonk::hinoki::pcs) fn stored(
         lane: usize,
         count: usize,
         leaf: impl Fn(usize) -> F,
     ) -> Self {
-        // Ledger: every leaf is kept, as in `lazy`, and as there the leaf level is not padded
-        // with units to a power of two: the layers read a missing entry as a unit. Each level
-        // is written once, already offset by one. Padding the leaves, and offsetting every
-        // level in a pass of its own, each went over paged memory again.
+        // Every leaf is kept, as in `lazy`, and as there the leaf level is not padded with
+        // units to a power of two: the layers read a missing entry as a unit. Each level is
+        // written once, already offset by one. Padding the leaves, and offsetting every level
+        // in a pass of its own, would each go over paged memory again.
         //
         // The large levels are also written in one pass, and none is read back to make the
         // next: an entry is the product of the leaves a power of two apart, so the pass takes
@@ -175,16 +204,19 @@ impl<'a> Tree<'a> {
     }
 }
 
-/// Ledger: the equality table of a point as two factors, so that a row round over a long lane
-/// does not also page through a table of the lane's length. Entry `i` is
+/// The equality table of a point as two factors, so that a row round over a long lane on a
+/// paged device does not also page through a table of the lane's length. Entry `i` is
 /// `low[i & (low.len() - 1)] * high[i >> split]`.
+#[cfg(hinoki_paged)]
 struct RowWeights {
     low: Vec<F>,
     high: Vec<F>,
     split: usize,
 }
 
+#[cfg(hinoki_paged)]
 impl RowWeights {
+    /// The two factors of the equality table of `point`.
     fn new(point: &[F]) -> Self {
         let split = point.len().div_ceil(2);
         let (low, high) = point.split_at(split);
@@ -195,10 +227,12 @@ impl RowWeights {
         }
     }
 
+    /// The table's length.
     fn len(&self) -> usize {
         self.low.len() * self.high.len()
     }
 
+    /// Entry `i` of the table.
     fn at(&self, i: usize) -> F {
         self.low[i & (self.low.len() - 1)] * self.high[i >> self.split]
     }
@@ -220,8 +254,9 @@ impl Lane {
 
     /// The lane's terms of a row round's two coefficients, as [`Layer::correction`] describes
     /// them. With `fold`, the lane is first bound at that challenge, as [`Lane::bind`] does
-    /// with twice the weights' length. Ledger: the bind and the terms share one pass, where a
-    /// pass each read every page of the lane twice.
+    /// with twice the weights' length. The bind and the terms share one pass, where a pass
+    /// each reads every page of the lane twice.
+    #[cfg(hinoki_paged)]
     fn round(&mut self, fold: Option<F>, weights: &RowWeights, send_one: bool) -> [F; 2] {
         let half = weights.len();
         let before = self.active;
@@ -289,8 +324,9 @@ impl Lane {
 /// difference from one. Folding a missing upper half only scales the prefix.
 pub(super) struct Layer {
     lanes: Vec<Lane>,
-    /// Ledger: the next row round's correction, when the last bind worked it out, with that
-    /// round's count of row coordinates and its `send_one`.
+    /// The next row round's correction, when the last bind worked it out, with that round's
+    /// count of row coordinates and its `send_one`.
+    #[cfg(hinoki_paged)]
     next: Option<(usize, bool, [F; 2])>,
 }
 
@@ -310,12 +346,54 @@ impl Layer {
                 }
             })
             .collect();
-        Self { lanes, next: None }
+        Self {
+            lanes,
+            #[cfg(hinoki_paged)]
+            next: None,
+        }
     }
 
     /// Add the change to the row-round coefficients from the auxiliary
     /// lanes. With only unit entries those lanes contribute one at the
     /// endpoint and zero to the quadratic coefficient.
+    #[cfg(not(hinoki_paged))]
+    pub(super) fn correction(&self, tail: &[F], send_one: bool) -> [F; 2] {
+        let row_weights = equality_table(tail);
+        let half = row_weights.len();
+        let mut total = [ProductSum::default(), ProductSum::default()];
+        for lane in &self.lanes {
+            let (left, right) = lane.children();
+            let (lo_l, hi_l) = left.split_at(half.min(left.len()));
+            let (lo_r, hi_r) = right.split_at(half.min(right.len()));
+            let mut terms = [ProductSum::default(), ProductSum::default()];
+            if right.is_empty() {
+                // A unit child leaves a linear polynomial.
+                let endpoint = if send_one { hi_l } else { lo_l };
+                for (&w, &a) in row_weights.iter().zip(endpoint) {
+                    terms[0].add(w, a);
+                }
+            } else {
+                // A lazy tree's leaf level omits the right child's unit
+                // padding, which is stored as zero.
+                for (i, (&w, &a)) in row_weights.iter().zip(lo_l).enumerate() {
+                    let b = lo_r.get(i).copied().unwrap_or(F::ZERO);
+                    let a_hi = hi_l.get(i).copied().unwrap_or(F::ZERO);
+                    let b_hi = hi_r.get(i).copied().unwrap_or(F::ZERO);
+                    let (end_a, end_b) = if send_one { (a_hi, b_hi) } else { (a, b) };
+                    terms[0].add(w, end_a + end_b + end_a * end_b);
+                    terms[1].add(w, (a + a_hi) * (b + b_hi));
+                }
+            }
+            for (sum, term) in total.iter_mut().zip(terms) {
+                sum.add(lane.weight, term.sum());
+            }
+        }
+        total.map(ProductSum::sum)
+    }
+
+    /// The same correction on a paged device, which may have it from the last bind: see
+    /// [`Layer::bind_ahead`].
+    #[cfg(hinoki_paged)]
     pub(super) fn correction(&mut self, tail: &[F], send_one: bool) -> [F; 2] {
         match self.next.take() {
             Some((bits, end, correction)) if bits == tail.len() && end == send_one => correction,
@@ -325,6 +403,7 @@ impl Layer {
 
     /// The correction for the row round with these row coordinates, after binding every lane
     /// at `fold` if there is one.
+    #[cfg(hinoki_paged)]
     fn round(&mut self, fold: Option<F>, tail: &[F], send_one: bool) -> [F; 2] {
         let weights = RowWeights::new(tail);
         let mut total = [ProductSum::default(), ProductSum::default()];
@@ -337,14 +416,19 @@ impl Layer {
         total.map(ProductSum::sum)
     }
 
-    /// Binds row coordinate `row_bits` at `at`. `next` is the tail and `send_one` of the row
-    /// round that follows, if one does. Its correction then comes out of the same pass, and
-    /// [`Layer::correction`] hands it over.
-    pub(super) fn bind(&mut self, row_bits: usize, at: F, next: Option<(&[F], bool)>) {
+    /// [`Layer::bind`] of row coordinate `row_bits` at `at`. `next` is the tail and
+    /// `send_one` of the row round that follows, if one does. Its correction then comes out
+    /// of the same pass over the lanes, and [`Layer::correction`] hands it over.
+    #[cfg(hinoki_paged)]
+    pub(super) fn bind_ahead(&mut self, row_bits: usize, at: F, next: Option<(&[F], bool)>) {
         if let Some((tail, send_one)) = next.filter(|(tail, _)| tail.len() + 1 == row_bits) {
             self.next = Some((tail.len(), send_one, self.round(Some(at), tail, send_one)));
             return;
         }
+        self.bind(row_bits, at);
+    }
+
+    pub(super) fn bind(&mut self, row_bits: usize, at: F) {
         let half = 1 << row_bits;
         for lane in &mut self.lanes {
             lane.bind(half, at);

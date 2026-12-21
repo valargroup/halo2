@@ -7,7 +7,8 @@ use core::ops::{Add, AddAssign, Mul, MulAssign, Sub};
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) struct F128(u128);
 
-// SAFETY: Ledger: a u128, whose zero is the field's.
+// SAFETY: a u128, whose zero is the field's.
+#[cfg(hinoki_paged)]
 #[allow(unsafe_code)]
 unsafe impl crate::plonk::hinoki::ZeroBytes for F128 {}
 
@@ -21,8 +22,8 @@ impl F128 {
 
     /// `self` when `keep` is set and zero when it is not, with no branch on `keep`.
     ///
-    /// Ledger: for values chosen by witness bits. A device that pages its memory out shows its
-    /// host which pages it touches, so a witness bit may not pick what is read or skipped.
+    /// For values chosen by witness bits. A device that pages its memory out shows its host
+    /// which pages it touches, so a witness bit may not pick what is read or skipped.
     #[inline]
     pub(super) fn masked(self, keep: bool) -> Self {
         Self::from_bits(self.bits() & 0u128.wrapping_sub(keep as u128))

@@ -1,6 +1,7 @@
 //! Interleaved Reed–Solomon encoding on binary subspaces and BLAKE3
 //! multiproofs. A Merkle leaf contains all lanes at a single evaluation point.
 
+#[cfg(hinoki_paged)]
 use crate::plonk::hinoki::zeros;
 use alloc::{vec, vec::Vec};
 #[cfg(feature = "std")]
@@ -126,10 +127,38 @@ impl Code {
 
     /// [`Self::commit_salted`] keeping only the tree above the coset roots.
     /// Queried cosets are encoded and hashed again when opened.
-    ///
-    /// Ledger: a message the page cache can't hold keeps its cosets instead. Encoding one
-    /// again costs two page reads for each of its pages, and keeping it costs nothing more:
-    /// its pages were written out while it was encoded.
+    #[cfg(not(hinoki_paged))]
+    fn commit_salted_roots(self, message: &[F], seed: Hash) -> Oracle {
+        let log = self.message_log - self.lanes_log;
+        let cosets = self.positions() >> log;
+        let source = RowSource::Salted {
+            message: message.to_vec(),
+            seed,
+        };
+        let mut roots = Vec::with_capacity(cosets);
+        for coset in 0..cosets {
+            let (_, levels) = coset_subtree(self, &source, coset);
+            roots.push(levels.last().unwrap()[0]);
+        }
+        let mut levels = vec![Vec::new(); log];
+        levels.push(roots);
+        while levels.last().unwrap().len() > 1 {
+            levels.push(hash_parents(levels.last().unwrap()));
+        }
+        Oracle {
+            code: self,
+            source,
+            levels,
+            lower: log,
+            opened: Mutex::new(None),
+        }
+    }
+
+    /// The same commitment on a paged device, where a message the page cache can't hold
+    /// keeps its cosets instead. Encoding one again costs two page reads for each of its
+    /// pages, and keeping it costs nothing more: its pages were written out while it was
+    /// encoded.
+    #[cfg(hinoki_paged)]
     fn commit_salted_roots(self, message: &[F], seed: Hash) -> Oracle {
         let log = self.message_log - self.lanes_log;
         let cosets = self.positions() >> log;
@@ -263,24 +292,6 @@ impl NovelBasis {
         output
     }
 
-    /// The entries of [`Self::scaled_at`] in order, each worked out when it is asked for.
-    ///
-    /// Ledger: for a table that a device would page out as it is built and back in for each
-    /// use. An entry costs one multiplication either way.
-    pub(super) fn walk(&self, log: usize, point: F, weight: F) -> BasisWalk {
-        let mut factors = Vec::with_capacity(log);
-        let mut value = point;
-        for i in 0..log {
-            factors.push(value * self.inverses[i]);
-            value *= value + self.normalizers[i];
-        }
-        BasisWalk {
-            factors,
-            products: vec![weight; log + 1],
-            index: 0,
-        }
-    }
-
     fn subspace(&self, i: usize, mut point: F) -> F {
         for &norm in &self.normalizers[..i] {
             point *= point + norm;
@@ -304,7 +315,77 @@ impl NovelBasis {
             .collect()
     }
 
+    #[cfg(not(hinoki_paged))]
+    fn evaluate_coset(&self, values: &mut [F], lanes: usize, mut offset: F, twiddles: &[Vec<F>]) {
+        let shifts: Vec<_> = self
+            .normalizers
+            .iter()
+            .zip(&self.inverses)
+            .map(|(&norm, &inverse)| {
+                let shift = offset * inverse;
+                offset *= offset + norm;
+                shift
+            })
+            .collect();
+
+        // Combine consecutive butterflies so each four-lane group is read
+        // once per two stages. The cosets share the twiddles by linearity.
+        let mut stages = (0..twiddles.len()).rev();
+        while let Some(i) = stages.next() {
+            let block_width = lanes << (i + 1);
+            if let Some(j) = stages.next() {
+                let n = block_width / 4;
+                for (k, block) in values.chunks_exact_mut(block_width).enumerate() {
+                    let high = twiddles[i][k] + shifts[i];
+                    let low_left = twiddles[j][2 * k] + shifts[j];
+                    let low_right = twiddles[j][2 * k + 1] + shifts[j];
+                    let (left, right) = block.split_at_mut(2 * n);
+                    let (a, b) = left.split_at_mut(n);
+                    let (c, d) = right.split_at_mut(n);
+                    for k in 0..n {
+                        let upper_a = a[k] + c[k] * high;
+                        let upper_b = b[k] + d[k] * high;
+                        let upper_c = upper_a + c[k];
+                        let upper_d = upper_b + d[k];
+                        a[k] = upper_a + upper_b * low_left;
+                        b[k] = a[k] + upper_b;
+                        c[k] = upper_c + upper_d * low_right;
+                        d[k] = c[k] + upper_d;
+                    }
+                }
+            } else {
+                for (block, &twiddle) in values.chunks_exact_mut(block_width).zip(&twiddles[i]) {
+                    let (low, high) = block.split_at_mut(block_width / 2);
+                    let twiddle = twiddle + shifts[i];
+                    for (a, b) in low.iter_mut().zip(high) {
+                        *a += *b * twiddle;
+                        *b += *a;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The entries of [`Self::scaled_at`] in order, each worked out when it is asked for, in
+    /// place of a table that a paged device pages out as it is built and back in for each
+    /// use. An entry costs one multiplication either way.
+    #[cfg(hinoki_paged)]
+    pub(super) fn walk(&self, log: usize, point: F, weight: F) -> BasisWalk {
+        let mut factors = Vec::with_capacity(log);
+        let mut value = point;
+        for i in 0..log {
+            factors.push(value * self.inverses[i]);
+            value *= value + self.normalizers[i];
+        }
+        BasisWalk {
+            factors,
+            products: vec![weight; log + 1],
+            index: 0,
+        }
+    }
+
     /// What a coset's offset adds to each stage's twiddles.
+    #[cfg(hinoki_paged)]
     fn shifts(&self, mut offset: F) -> Vec<F> {
         self.normalizers
             .iter()
@@ -317,6 +398,8 @@ impl NovelBasis {
             .collect()
     }
 
+    /// [`Self::stages`] for every stage of a coset at `offset`.
+    #[cfg(hinoki_paged)]
     fn evaluate_coset(&self, values: &mut [F], lanes: usize, offset: F, twiddles: &[Vec<F>]) {
         Self::stages(
             values,
@@ -330,6 +413,7 @@ impl NovelBasis {
 
     /// The stages below `top` on `values`, which are block `index` of the blocks stage
     /// `top - 1` works in.
+    #[cfg(hinoki_paged)]
     fn stages(
         values: &mut [F],
         lanes: usize,
@@ -385,13 +469,14 @@ impl NovelBasis {
     /// each with its first row. Returns the rows, unless the message is small and `keep` does
     /// not ask for them.
     ///
-    /// Ledger: ordered for a device that pages its memory through a cache of `CACHE_BYTES`.
+    /// Ordered for a device that pages its memory through a cache of `CACHE_BYTES`.
     /// Copying the message and running every stage over all of it is some six passes over
     /// memory the cache can't hold. Here the top stages are one pass, which takes a column of
     /// the message at a time and writes it to its places in the coset. The stages below them
     /// run on one block at a time while it is in the cache, where `visit` can hash it. A
     /// message of half the cache or less stays in it, so each block is worked out from it in
     /// a buffer, and the coset is stored only on request.
+    #[cfg(hinoki_paged)]
     fn encode_coset(
         &self,
         message: &[F],
@@ -489,6 +574,7 @@ impl NovelBasis {
 }
 
 /// See [`NovelBasis::walk`].
+#[cfg(hinoki_paged)]
 pub(super) struct BasisWalk {
     /// What bit `i` of an entry's index multiplies the entry by.
     factors: Vec<F>,
@@ -498,6 +584,7 @@ pub(super) struct BasisWalk {
     index: usize,
 }
 
+#[cfg(hinoki_paged)]
 impl Iterator for BasisWalk {
     type Item = F;
 
@@ -517,11 +604,14 @@ impl Iterator for BasisWalk {
     }
 }
 
-// Ledger: the page cache `encode_coset` plans for and the size of its pages, and the most
-// blocks its top pass takes a column from at once. The pass reads a page of each and writes a
-// page of each. Other sizes on the device cost speed, not correctness.
+// The page cache `encode_coset` plans for and the size of its pages, and the most blocks its
+// top pass takes a column from at once. The pass reads a page of each and writes a page of
+// each. Other sizes on the device cost speed, not correctness.
+#[cfg(hinoki_paged)]
 const CACHE_BYTES: usize = 16 << 10;
+#[cfg(hinoki_paged)]
 const PAGE_BYTES: usize = 256;
+#[cfg(hinoki_paged)]
 const TOP_RADIX_LOG: usize = 4;
 
 const NODE_DOMAIN: &str = "Halo2 BitZ codeword Merkle node v1";
@@ -587,24 +677,22 @@ fn hash_parents(children: &[Hash]) -> Vec<Hash> {
     if children.len().is_multiple_of(8) {
         return batch::parents(children);
     }
-    #[cfg(not(hinoki_paged))]
-    return children
-        .par_chunks_exact(2)
-        .map(|pair| hash_node(&pair[0], &pair[1]))
-        .collect();
     // A paged device: one hasher for all the pairs, as in `hash_salted_leaves`.
-    #[cfg(hinoki_paged)]
-    {
+    if cfg!(hinoki_paged) {
         let mut hash = blake3::Hasher::new_derive_key(NODE_DOMAIN);
-        children
+        return children
             .chunks_exact(2)
             .map(|pair| {
                 hash.reset();
                 hash.update(&pair[0]);
                 *hash.update(&pair[1]).finalize().as_bytes()
             })
-            .collect()
+            .collect();
     }
+    children
+        .par_chunks_exact(2)
+        .map(|pair| hash_node(&pair[0], &pair[1]))
+        .collect()
 }
 
 #[cfg(all(
@@ -720,15 +808,51 @@ pub(super) struct Oracle {
     levels: Vec<Vec<Hash>>,
     // Levels below this one are not stored. Openings encode their cosets again.
     lower: usize,
-    // Ledger: each coset's rows and tree, where `commit_salted_roots` kept them.
-    cosets: Vec<(Vec<F>, Vec<Vec<Hash>>)>,
     // Siblings found while regenerating rows, for the following `open`.
     opened: Mutex<Option<(Vec<usize>, Vec<Hash>)>>,
+    // Each coset's rows and tree, where `commit_salted_roots` kept them.
+    #[cfg(hinoki_paged)]
+    cosets: Vec<(Vec<F>, Vec<Vec<Hash>>)>,
+}
+
+/// Encode one coset of a salted commitment and hash its subtree, returning
+/// the coset's rows and every tree level from its leaves to its root.
+#[cfg(not(hinoki_paged))]
+fn coset_subtree(code: Code, source: &RowSource, coset: usize) -> (Vec<F>, Vec<Vec<Hash>>) {
+    let (message, seed) = match source {
+        RowSource::Salted { message, seed } => (message, seed),
+        #[cfg(test)]
+        RowSource::Encoded(_) => unreachable!("salted commitment"),
+    };
+    let log = code.message_log - code.lanes_log;
+    let rows_per_coset = 1 << log;
+    let basis = NovelBasis::new(log);
+    let twiddles = basis.twiddles(log);
+    let first_row = coset * rows_per_coset;
+    let mut block = message.clone();
+    basis.evaluate_coset(
+        &mut block,
+        code.lanes(),
+        F::from_bits(first_row as u128),
+        &twiddles,
+    );
+    let mut salts = vec![[0; 32]; rows_per_coset];
+    let mut stream = blake3::Hasher::new_keyed(seed).finalize_xof();
+    stream.set_position((first_row * size_of::<Hash>()) as u64);
+    stream.fill(salts.as_flattened_mut());
+    let mut leaves = vec![[0; 32]; rows_per_coset];
+    hash_salted_leaves(&block, &salts, code.lanes(), &mut leaves);
+    let mut levels = vec![leaves];
+    while levels.last().unwrap().len() > 1 {
+        levels.push(hash_parents(levels.last().unwrap()));
+    }
+    (block, levels)
 }
 
 /// Encode one coset of a salted commitment and hash its subtree, returning
 /// the coset's rows and every tree level from its leaves to its root. The rows
 /// are as [`NovelBasis::encode_coset`] returns them for `keep`.
+#[cfg(hinoki_paged)]
 fn coset_subtree(
     code: Code,
     message: &[F],
@@ -773,8 +897,9 @@ impl Oracle {
             source,
             levels,
             lower: 0,
-            cosets: Vec::new(),
             opened: Mutex::new(None),
+            #[cfg(hinoki_paged)]
+            cosets: Vec::new(),
         }
     }
 
@@ -806,13 +931,18 @@ impl Oracle {
         let mut rows = vec![F::ZERO; positions.len() * lanes];
         let mut cosets: Vec<usize> = positions.iter().map(|&p| p >> log).collect();
         cosets.dedup();
+        #[cfg(hinoki_paged)]
         let (message, seed) = match &self.source {
             RowSource::Salted { message, seed } => (message, seed),
             #[cfg(test)]
             RowSource::Encoded(_) => unreachable!("salted commitment"),
         };
         for coset in cosets {
+            #[cfg(not(hinoki_paged))]
+            let (block, levels) = coset_subtree(self.code, &self.source, coset);
+            #[cfg(hinoki_paged)]
             let encoded;
+            #[cfg(hinoki_paged)]
             let (block, levels) = match self.cosets.get(coset) {
                 Some(kept) => kept,
                 None => {
