@@ -408,13 +408,31 @@ impl Block {
                         let gs = gates(i + base);
                         let ls = products(p + base);
                         let rs = independent_products(gs, ls);
-                        for n in 0..4 {
-                            let k = base + n;
-                            let [carry, x, s] = run_weights::<C>(kind, gs[n], ls[n], rs[n]);
-                            work[out - 1 + k] += previous + carry;
-                            previous = C::gate(gs[n]);
-                            work[a + k] += x;
-                            work[sum + k] += s;
+                        // A BLAKE word addition advances three streams together.
+                        // Select the carry layout once for the batch and update
+                        // four consecutive registers per stream. The ranges can
+                        // overlap, so borrow each one only for its own updates.
+                        let mut apply = |layout| {
+                            let updates: [[C; 3]; 4] =
+                                std::array::from_fn(|n| run_weights(layout, gs[n], ls[n], rs[n]));
+                            for (n, dst) in work[out - 1 + base..][..4].iter_mut().enumerate() {
+                                *dst += previous + updates[n][0];
+                                previous = C::gate(gs[n]);
+                            }
+                            for (dst, [_, x, _]) in work[a + base..][..4].iter_mut().zip(updates) {
+                                *dst += x;
+                            }
+                            for (dst, [_, _, s]) in work[sum + base..][..4].iter_mut().zip(updates)
+                            {
+                                *dst += s;
+                            }
+                        };
+                        match kind {
+                            LEFT_SUM => apply(LEFT_SUM),
+                            LEFT_FEEDBACK => apply(LEFT_FEEDBACK),
+                            RIGHT_FEEDBACK => apply(RIGHT_FEEDBACK),
+                            COMPACT_FEEDBACK => apply(COMPACT_FEEDBACK),
+                            _ => unreachable!("only compiler-generated runs are evaluated"),
                         }
                     }
                     for k in paired..count {
@@ -512,6 +530,35 @@ mod tests {
     use super::*;
 
     use crate::plonk::hinoki::BinaryCircuit;
+    #[test]
+    fn carry_batches_accumulate_overlapping_register_ranges() {
+        // Two input streams overlap one another and the previous carry.
+        // Start nonzero to catch overwrites at batch and tail boundaries.
+        for count in [4, 5, 30, 31, 62, 63] {
+            let block = Block {
+                slots: 0..70,
+                derived: 0..0,
+                gate: 5,
+                product: 3,
+                imports: vec![],
+                gates: [vec![PRODUCT, count, LEFT_SUM, 6, 1, 2].into()].into(),
+                definitions: [].into(),
+            };
+            let gate = |i| F::from_bits((i as u128 + 7) << 72);
+            let product = |i| F::from_bits((i as u128 + 31) << 60);
+            let mut got = vec![F::ONE; block.work_len()];
+            let mut expected = got.clone();
+            block.evaluate(&mut got, &gate, &product);
+            for k in 0..count {
+                let g = gate(5 + k as usize);
+                let l = product(3 + k as usize);
+                let single = [PRODUCT | (6 + k), PRODUCT | (1 + k), 2 + k, 5 + k];
+                add_compact(&mut expected, &single, g, l, g * l);
+            }
+            assert_eq!(got, expected);
+        }
+    }
+
     #[test]
     fn repeated_blocks_share_code_but_route_to_distinct_inputs() {
         let mut builder = BinaryCircuit::builder().with_aligned_projection();
