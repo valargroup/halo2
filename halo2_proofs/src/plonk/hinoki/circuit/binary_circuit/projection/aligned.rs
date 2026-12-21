@@ -2,7 +2,7 @@
 //! Only the index assignments are part of the key. All weights are proof-local.
 
 pub(super) mod slots;
-use super::{Plan, ProjectedSlots};
+use super::{execute::Components, Plan, ProjectedSlots};
 use crate::plonk::hinoki::{
     binary_field::{ProductSum, F128 as F},
     transcript::BufferedHasher,
@@ -210,7 +210,7 @@ impl Table<'_> {
 }
 
 struct Template {
-    components: [Vec<F>; 3],
+    components: Vec<Components>,
     scales: Vec<[F; 3]>,
 }
 
@@ -233,27 +233,27 @@ impl Plan {
                 let (gs, gl) = gates.split(p.width);
                 let (ls, ll) = products.split(p.width);
                 let scales = gs.into_iter().zip(ls).map(|(x, y)| [x, y, x * y]).collect();
-                let gate = |j| Table(&gl, g.1).at(p.gate / p.width + (j - b.gate));
-                let product = |j| Table(&ll, l.1).at(p.product / p.width + (j - b.product));
-                // Use separate instantiations so each linear evaluation
-                // eliminates the other leg and all bilinear products.
-                let mut components: [Vec<F>; 3] =
-                    std::array::from_fn(|_| vec![F::ZERO; b.work_len()]);
-                b.evaluate(&mut components[0], &gate, &|_| F::ZERO);
-                b.evaluate(&mut components[1], &|_| F::ZERO, &product);
-                b.evaluate(&mut components[2], &gate, &product);
-                for work in &mut components {
-                    b.propagate(work);
-                    work.copy_within(b.imports_start().., 1 + b.slots.len());
-                    work.truncate(1 + b.slots.len() + b.imports.len());
+                let gates = Table(&gl, g.1);
+                let products = Table(&ll, l.1);
+                let gate_index = |j| p.gate / p.width + (j - b.gate);
+                let product_index = |j| p.product / p.width + (j - b.product);
+                // Each register is linear in the three lane scales x, y
+                // and x*y. Route all three coefficients in one traversal.
+                let mut work = vec![Components([F::ZERO; 3]); b.work_len()];
+                b.evaluate_with(
+                    &mut work,
+                    &|j| gates.at(gate_index(j)),
+                    &|j| products.at(product_index(j)),
+                    &|j| gates.four(gate_index(j)),
+                    &|j| products.four(product_index(j)),
+                );
+                b.propagate(&mut work);
+                work.copy_within(b.imports_start().., 1 + b.slots.len());
+                work.truncate(1 + b.slots.len() + b.imports.len());
+                Template {
+                    components: work,
+                    scales,
                 }
-                // Subtracting both linear terms from the joint evaluation
-                // leaves the bilinear part. Subtraction is XOR in this field.
-                let [a, b, c] = &mut components;
-                for ((z, &x), &y) in c.iter_mut().zip(a.iter()).zip(b.iter()) {
-                    *z += x + y
-                }
-                Template { components, scales }
             })
             .collect();
 
@@ -306,12 +306,12 @@ impl Plan {
             }
             let t = &templates[p.group];
             let [x, y, z] = t.scales[p.lane];
-            let [a, d, c] = &t.components;
             let combine = |j: usize| {
                 let mut sum = ProductSum::default();
-                sum.add(a[j], x);
-                sum.add(d[j], y);
-                sum.add(c[j], z);
+                let [a, d, c] = t.components[j].0;
+                sum.add(a, x);
+                sum.add(d, y);
+                sum.add(c, z);
                 sum.sum()
             };
             constant += combine(0);
