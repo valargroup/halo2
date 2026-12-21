@@ -1,6 +1,7 @@
 //! Put the repeated, binary-only slots first. All remaining slots retain
 //! their relative order, including every arithmetic word-addition interval.
 use super::{Plan, ProductSum, Table, Template, F};
+use crate::plonk::hinoki::circuit::binary_circuit::NO_ALIGNED_GROUP;
 use std::ops::Range;
 
 struct Segment {
@@ -28,10 +29,7 @@ impl Plan {
         base: usize,
         binary_only: impl Fn(Range<usize>) -> bool,
     ) -> Result<SlotOrder, &'static str> {
-        let layout = self
-            .alignment
-            .as_ref()
-            .ok_or("aligned projection formed no group of repeated blocks")?;
+        let layout = self.alignment.as_ref().ok_or(NO_ALIGNED_GROUP)?;
         let mut prefix = 0;
         let mut starts = Vec::new();
         for &id in &layout.groups {

@@ -1,6 +1,6 @@
 //! Place the arithmetic witness in a prefix of the packed commitment.
 
-use crate::plonk::hinoki::circuit::binary_circuit::projection::SlotOrder;
+use crate::plonk::hinoki::circuit::binary_circuit::{projection::SlotOrder, NO_ALIGNED_GROUP};
 use std::collections::BTreeSet;
 
 use super::{word_from_bits, Atom, Compiler, Fp, Packed, PrimeField, Slot, Value, WordShape};
@@ -312,7 +312,7 @@ impl Compiler {
             Some(plan) => plan.slot_order(rows, arithmetic_bits, |range| {
                 classes[range].iter().all(|&c| c == BINARY_ONLY as u8)
             }),
-            None => Err("aligned projection formed no group of repeated blocks"),
+            None => Err(NO_ALIGNED_GROUP),
         };
         let order = match order {
             Ok(order) => Some(order),

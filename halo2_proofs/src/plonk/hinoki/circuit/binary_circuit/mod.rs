@@ -201,6 +201,10 @@ pub struct BinaryCircuit {
     alignment: Alignment,
 }
 
+/// Why a circuit that required aligned projection cannot build a key.
+pub(in crate::plonk::hinoki) const NO_ALIGNED_GROUP: &str =
+    "aligned projection formed no group of repeated blocks";
+
 /// Whether, and how strictly, the builder asked for aligned projection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Alignment {
@@ -357,6 +361,20 @@ impl BinaryCircuit {
     /// Whether building the key must fail instead of falling back.
     pub(in crate::plonk::hinoki) fn requires_alignment(&self) -> bool {
         self.alignment == Alignment::Required
+    }
+
+    /// Refuse a circuit that required aligned projection but formed no
+    /// group. Checked for every key layout; slot packing is checked later,
+    /// only for a separated witness.
+    pub(in crate::plonk::hinoki) fn check_alignment(&self) -> Result<(), &'static str> {
+        let aligned = self
+            .projection
+            .as_ref()
+            .is_some_and(|plan| plan.is_aligned());
+        if self.requires_alignment() && !aligned {
+            return Err(NO_ALIGNED_GROUP);
+        }
+        Ok(())
     }
 
     /// Start building a binary circuit.
@@ -664,11 +682,12 @@ impl BinaryCircuitBuilder {
     }
 
     /// Like [`Self::with_aligned_projection`], but building the key fails
-    /// instead of falling back: when no group forms, or when the separated
-    /// witness cannot pack the grouped slots because a grouped block holds
-    /// a word-addition slot, a group is wider than the opening rows, or a
-    /// group would start at a misaligned packed address. The digest of a
-    /// key that builds is the same as with [`Self::with_aligned_projection`].
+    /// instead of falling back: when no group forms, for any key layout, or
+    /// when a separated binary witness cannot pack the grouped slots because
+    /// a grouped block holds a word-addition slot, a group is wider than the
+    /// opening rows, or a group would start at a misaligned packed address.
+    /// The digest of a key that builds is the same as with
+    /// [`Self::with_aligned_projection`].
     pub fn require_aligned_projection(mut self) -> Self {
         self.alignment = Alignment::Required;
         self

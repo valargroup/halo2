@@ -1042,17 +1042,25 @@ mod tests {
         b.build()
     }
 
-    /// Compile with a separated binary witness of `rows` packed rows, and
-    /// say whether the grouped slots were packed with shared coordinates.
-    fn packs_grouped_slots(binary: BinaryCircuit, rows: usize) -> Result<bool, String> {
+    /// Compile with a separated binary witness of `rows` packed rows, or
+    /// without one when `rows` is `None`.
+    fn compile_blocks(
+        binary: BinaryCircuit,
+        rows: Option<usize>,
+    ) -> Result<crate::plonk::hinoki::circuit::relation::Relation, String> {
         use crate::plonk::{
             hinoki::circuit::relation::Relation, keygen::assembly::Assembly, ConstraintSystem,
         };
         let mut cs = ConstraintSystem::<pasta_curves::pallas::Base>::default();
         cs.advice_column();
         let data = Assembly::new(4, &cs).unwrap().finish(cs);
-        let relation = Relation::compile_binary(&data, None, binary, false, Some(rows))
-            .map_err(|e| e.to_string())?;
+        Relation::compile_binary(&data, None, binary, false, rows).map_err(|e| e.to_string())
+    }
+
+    /// Compile with a separated binary witness of `rows` packed rows, and
+    /// say whether the grouped slots were packed with shared coordinates.
+    fn packs_grouped_slots(binary: BinaryCircuit, rows: usize) -> Result<bool, String> {
+        let relation = compile_blocks(binary, Some(rows))?;
         Ok(relation.separated_binary.unwrap().order.is_some())
     }
 
@@ -1180,6 +1188,17 @@ mod tests {
             packs_grouped_slots(few, 128),
             Err("aligned projection formed no group of repeated blocks".into())
         );
+
+        // The same holds for a key without a separated binary witness.
+        let few = repeated_blocks(BinaryCircuitBuilder::with_aligned_projection, 2, false);
+        assert!(compile_blocks(few, None).is_ok());
+        let few = repeated_blocks(BinaryCircuitBuilder::require_aligned_projection, 2, false);
+        assert_eq!(
+            compile_blocks(few, None).err(),
+            Some("aligned projection formed no group of repeated blocks".into())
+        );
+        let grouped = repeated_blocks(BinaryCircuitBuilder::require_aligned_projection, 25, false);
+        assert!(compile_blocks(grouped, None).is_ok());
     }
 
     #[test]
