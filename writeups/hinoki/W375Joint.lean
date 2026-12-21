@@ -22,7 +22,8 @@
     from this permutation. The payload can include correlated product words.
   * W375Ring.lean transports the expanded field claim through batching and
     ring switching under explicit wiring and clear sumcheck assumptions.
-    The enlarged disclosure map still needs its own coverage argument.
+    W375Coverage.lean bounds the final-message part of the enlarged map.
+    The remaining disclosures still need a simultaneous coverage bound.
 
   What the surrounding protocol must supply
   * An efficient public setup, causal query tree and finish procedure modeling
