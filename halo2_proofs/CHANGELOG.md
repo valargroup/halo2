@@ -7,6 +7,12 @@ and this project adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Added
+- Experimental Hinoki binary circuits can check temporary products in a
+  separate masked layer. Use `BinaryCircuitBuilder::try_build` to reject
+  temporaries without a subsequent gate. Nested products require dense
+  verification. Circuits opting in require new keys and a matching proof reader.
+
 ## [0.4.2] - 2026-11-26
 ### Added
 - Default-enabled `glv` feature flag that enables `pasta_curves/glv` for MSM
