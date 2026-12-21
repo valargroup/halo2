@@ -515,9 +515,9 @@ impl Block {
                     header if header & RUN != 0 => {
                         let count = code[1] as usize;
                         let (ends, rest) = code[2..].split_at((header & !RUN) as usize);
-                        match ends {
-                            &[a, b, c] => propagate_word(work, j, count, [a, b, c]),
-                            &[a, b, c, d, e, f] => {
+                        match *ends {
+                            [a, b, c] => propagate_word(work, j, count, [a, b, c]),
+                            [a, b, c, d, e, f] => {
                                 propagate_word(work, j, count, [a, b, c, d, e, f])
                             }
                             _ => {
