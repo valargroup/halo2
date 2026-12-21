@@ -69,3 +69,10 @@ type Program = Arc<[Arc<[u32]>]>;
 const PRODUCT: u32 = 1 << 31;
 // The high bit is free on definition lengths, which never mark a product.
 const RUN: u32 = 1 << 31;
+
+// Each run stores the output, two other registers and which input
+// reads the preceding output. The sum's side fixes its product weight.
+const LEFT_SUM: u32 = 0;
+const LEFT_FEEDBACK: u32 = 1;
+const RIGHT_FEEDBACK: u32 = 2;
+const COMPACT_FEEDBACK: u32 = 3;

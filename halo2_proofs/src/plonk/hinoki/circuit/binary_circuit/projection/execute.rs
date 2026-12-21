@@ -1,6 +1,8 @@
 //! Evaluate gate weights independently, then substitute derived forms in dependency order.
 
-use super::{Block, Plan, MAX_BATCH, PRODUCT, RUN};
+use super::{
+    Block, Plan, COMPACT_FEEDBACK, LEFT_FEEDBACK, LEFT_SUM, MAX_BATCH, PRODUCT, RIGHT_FEEDBACK, RUN,
+};
 use crate::plonk::hinoki::binary_field::{independent_products, F128 as F};
 
 /// The serial path stores blocks in reverse order. Parallel batches use
@@ -243,6 +245,19 @@ fn add_compact(work: &mut [F], short: &[u32], g: F, l: F, r: F) {
     work[short[3] as usize] += r;
 }
 
+// Coefficients of the previous output and the two advancing registers.
+// l names the left factor, r the right. The new output always receives g.
+#[inline(always)]
+fn run_weights(kind: u32, g: F, l: F, r: F) -> [F; 3] {
+    match kind {
+        LEFT_SUM => [l + r, g + r, l],
+        LEFT_FEEDBACK => [g + r, l + r, l],
+        RIGHT_FEEDBACK => [g + l, l + r, r],
+        COMPACT_FEEDBACK => [r, g + l + r, l],
+        _ => unreachable!("only compiler-generated runs are evaluated"),
+    }
+}
+
 // Read the current weight only after later definitions have contributed
 // to it, including when the dependency is inside a group of four.
 #[inline(always)]
@@ -302,9 +317,10 @@ impl Block {
             while !code.is_empty() {
                 if code[0] == PRODUCT {
                     let count = code[1] as usize;
-                    let out = code[2] as usize;
-                    let a = code[3] as usize;
-                    let sum = code[4] as usize;
+                    let kind = code[2];
+                    let out = code[3] as usize;
+                    let a = code[4] as usize;
+                    let sum = code[5] as usize;
                     assert!(
                         work.len() >= out + count
                             && work.len() >= a + count
@@ -320,25 +336,27 @@ impl Block {
                         let rs = independent_products(gs, ls);
                         for n in 0..4 {
                             let k = base + n;
-                            work[out - 1 + k] += previous + ls[n] + rs[n];
+                            let [carry, x, s] = run_weights(kind, gs[n], ls[n], rs[n]);
+                            work[out - 1 + k] += previous + carry;
                             previous = gs[n];
-                            work[a + k] += gs[n] + rs[n];
-                            work[sum + k] += ls[n];
+                            work[a + k] += x;
+                            work[sum + k] += s;
                         }
                     }
                     for k in paired..count {
                         let g = gate(i + k);
                         let l = product(p + k);
                         let r = g * l;
-                        work[out - 1 + k] += previous + l + r;
+                        let [carry, x, s] = run_weights(kind, g, l, r);
+                        work[out - 1 + k] += previous + carry;
                         previous = g;
-                        work[a + k] += g + r;
-                        work[sum + k] += l;
+                        work[a + k] += x;
+                        work[sum + k] += s;
                     }
                     work[out + count - 1] += previous;
                     i += count;
                     p += count;
-                    code = &code[5..];
+                    code = &code[6..];
                     continue;
                 }
                 // Only pair single compact instructions. A run or a

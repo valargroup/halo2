@@ -1,7 +1,9 @@
 //! Translate the checked circuit into shared pages of block-local instructions.
 
 use super::super::{Affine, BinaryCircuit, Wire};
-use super::{Block, Boundary, Plan, PRODUCT, RUN};
+use super::{
+    Block, Boundary, Plan, COMPACT_FEEDBACK, LEFT_FEEDBACK, LEFT_SUM, PRODUCT, RIGHT_FEEDBACK, RUN,
+};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -235,24 +237,47 @@ pub(super) fn encode_runs(mut page: &[u32], mut end: usize, code: &mut Vec<u32>)
     }
 }
 
-// A run consists of shared sums on the left, with the previous output
-// as the carry. Each step advances all four registers by one. The
-// marked output zero is available as a tag because outputs are slots.
-fn append_short(code: &mut Vec<u32>, previous: Option<usize>, short: [u32; 4]) -> Option<usize> {
-    let [out, a, sum, carry] = short;
-    if a & PRODUCT == 0 || sum & PRODUCT != 0 || carry.checked_add(1) != Some(out & !PRODUCT) {
-        code.extend(short);
+// Preserve all four words of each compact gate implicitly. The output
+// advances by one, and the feedback register is always output minus one.
+fn run_step([out, a, sum, c]: [u32; 4]) -> Option<[u32; 4]> {
+    let out = out & !PRODUCT;
+    let prev = out - 1;
+    if a & PRODUCT == 0 {
+        return (c == prev).then_some([COMPACT_FEEDBACK, out, a, sum]);
+    }
+    let a = a & !PRODUCT;
+    if c == prev && sum & PRODUCT == 0 {
+        return Some([LEFT_SUM, out, a, sum]);
+    }
+    if a != prev || c == u32::MAX {
         return None;
     }
+    let kind = if sum & PRODUCT == 0 {
+        LEFT_FEEDBACK
+    } else {
+        RIGHT_FEEDBACK
+    };
+    Some([kind, out, c, sum & !PRODUCT])
+}
+
+fn append_short(code: &mut Vec<u32>, previous: Option<usize>, short: [u32; 4]) -> Option<usize> {
+    let Some([kind, out, x, s]) = run_step(short) else {
+        code.extend(short);
+        return None;
+    };
     if let Some(start) = previous {
-        let (count, first, x, s) = match code[start..] {
-            [PRODUCT, count, first, x, s] => (count, first, x, s),
-            [first, x, s, _] => (1, first & !PRODUCT, x & !PRODUCT, s),
+        let (count, [k, first, a, b]) = match code[start..] {
+            [PRODUCT, n, k, y, a, b] => (n, [k, y, a, b]),
+            [y, a, b, c] => (1, run_step([y, a, b, c]).unwrap()),
             _ => unreachable!("previous carry ends at the next instruction"),
         };
-        if first + count == out & !PRODUCT && x + count == a & !PRODUCT && s + count == sum {
+        if k == kind
+            && first + count == out
+            && a.checked_add(count) == Some(x)
+            && b.checked_add(count) == Some(s)
+        {
             code.truncate(start);
-            code.extend([PRODUCT, count + 1, first, x, s]);
+            code.extend([PRODUCT, count + 1, kind, first, a, b]);
             return Some(start);
         }
     }
@@ -405,5 +430,54 @@ impl Plan {
             schedules: Default::default(),
             incoming: Default::default(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plonk::hinoki::binary_field::F128 as F;
+
+    #[test]
+    fn feedback_runs_match_individual_gates_on_both_sides() {
+        for n in 2..=PAGE as u32 {
+            for (kind, first) in [
+                (LEFT_SUM, [PRODUCT | 65, PRODUCT | 1, 130, 64]),
+                (LEFT_FEEDBACK, [PRODUCT | 65, PRODUCT | 64, 130, 1]),
+                (
+                    RIGHT_FEEDBACK,
+                    [PRODUCT | 65, PRODUCT | 64, PRODUCT | 130, 1],
+                ),
+                (COMPACT_FEEDBACK, [PRODUCT | 65, 1, 130, 64]),
+            ] {
+                let mut packed = Vec::new();
+                let mut plain = Vec::new();
+                let mut previous = None;
+                for i in 0..n {
+                    let gate = first.map(|r| r + i);
+                    plain.extend(gate);
+                    previous = append_short(&mut packed, previous, gate);
+                }
+                assert_eq!(packed.len(), 6);
+                assert_eq!(&packed[..3], &[PRODUCT, n, kind]);
+                let eval = |page: Vec<u32>| {
+                    let block = Block {
+                        slots: 0..193,
+                        derived: 0..0,
+                        gate: 3,
+                        product: 7,
+                        imports: vec![],
+                        gates: Arc::from([Arc::from(page)]),
+                        definitions: Arc::from([]),
+                    };
+                    let mut work = vec![F::ONE; block.work_len()];
+                    block.evaluate(&mut work, &|i| F::from_bits(i as u128 + 5), &|i| {
+                        F::from_bits(i as u128 * 17)
+                    });
+                    work
+                };
+                assert_eq!(eval(packed), eval(plain));
+            }
+        }
     }
 }
