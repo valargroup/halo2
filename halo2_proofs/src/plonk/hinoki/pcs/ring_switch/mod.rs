@@ -42,12 +42,22 @@ pub(super) fn reduce_masked(
         prover.map(|(_, masks)| &masks[affine_words..affine_words + 2 * layout.rounds]),
     )?;
     let (lane_point, packed_point) = terminal.point.split_at(PACKING_LOG);
-    let packed_eq = equality_table(packed_point);
+    let packed_eq = prover.map(|_| equality_table(packed_point));
     let lane_weights: [F; LANES] = equality_table(lane_point)
         .try_into()
         .unwrap_or_else(|_| unreachable!("one weight per bit of a packed word"));
     let lane_weights = lane_weights.map(|w| w * terminal.weight);
-    let slices = prover.map(|(witness, _)| tensor_slices(&packed_eq, witness));
+    let slices = packed_eq
+        .as_deref()
+        .zip(prover)
+        .map(|(eq, (witness, _))| tensor_slices(eq, witness));
+    let word_weights = match packed_eq.as_deref() {
+        Some(eq) => trace_packing::WordWeights::Dense(&eq[..layout.witness_words]),
+        None => trace_packing::WordWeights::Prefix {
+            point: packed_point,
+            count: layout.witness_words,
+        },
+    };
     // Include the inherited mask claim as its value times the product of
     // all address coordinates. Its Boolean cube sum is that value, and it
     // affects only the linear coefficient in each round.
@@ -60,7 +70,7 @@ pub(super) fn reduce_masked(
         exchange,
         trace_packing::Claim {
             target: terminal.target,
-            word_weights: &packed_eq[..layout.witness_words],
+            word_weights,
             lane_weights: &lane_weights,
             sumcheck_weights: &mask_weights,
         },

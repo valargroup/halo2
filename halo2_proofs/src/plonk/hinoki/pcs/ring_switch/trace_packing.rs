@@ -67,11 +67,49 @@ impl TraceBasis {
     }
 }
 
+// The prover already has the dense table for its tensor slices.
+// Verification only needs the committed prefix in packed address order.
+pub(super) enum WordWeights<'a> {
+    Dense(&'a [F]),
+    Prefix { point: &'a [F], count: usize },
+}
+
+impl WordWeights<'_> {
+    fn mapped(self, map: &BitLinearMap, extra: usize) -> Vec<F> {
+        let (point, count) = match self {
+            Self::Dense(words) => {
+                return words
+                    .into_par_iter()
+                    .map(|word| map.at(0, &word.to_bytes()))
+                    .collect()
+            }
+            Self::Prefix { point, count } => (point, count),
+        };
+        // The low coordinates vary fastest. Keep their table small and
+        // multiply by the high coordinate only for occupied words.
+        let (low, high) = point.split_at(point.len().min(8));
+        let low = super::equality_table(low);
+        let high = super::equality_table(high);
+        assert!(count <= low.len() * high.len());
+        let mut result = Vec::with_capacity(count + extra);
+        result.resize(count, F::ZERO);
+        result
+            .par_chunks_mut(low.len())
+            .zip(&high)
+            .for_each(|(out, &scale)| {
+                for (entry, &weight) in out.iter_mut().zip(&low) {
+                    *entry = map.at(0, &(weight * scale).to_bytes());
+                }
+            });
+        result
+    }
+}
+
 /// The claim is a tensor-weighted sum of the witness bits plus an ordinary
 /// field-linear form in the auxiliary sumcheck masks.
 pub(super) struct Claim<'a> {
     pub(super) target: F,
-    pub(super) word_weights: &'a [F],
+    pub(super) word_weights: WordWeights<'a>,
     pub(super) lane_weights: &'a [F; LANES],
     pub(super) sumcheck_weights: &'a [F],
 }
@@ -149,9 +187,7 @@ pub(super) fn reduce(
     let mask_multiplier = dot(&basis.dual, &gamma);
     let mut weights = claim
         .word_weights
-        .into_par_iter()
-        .map(|word| packed_map.at(0, &word.to_bytes()))
-        .collect::<Vec<_>>();
+        .mapped(&packed_map, claim.sumcheck_weights.len() + MASK_WORDS);
     weights.extend(claim.sumcheck_weights.iter().map(|&w| w * mask_multiplier));
     weights.extend(delta.iter().zip(&gamma).map(|(&d, &g)| g + eta * d));
     weights.extend([eta, F::ONE]);
@@ -161,6 +197,33 @@ pub(super) fn reduce(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mapped_prefix_matches_dense_packed_weights() {
+        let coefficients: Vec<_> = (0..LANES)
+            .map(|i| F::from_bits(1u128 << ((i * 13) % LANES)))
+            .collect();
+        let map = BitLinearMap::new(&coefficients);
+        for log in [0, 7, 8, 9, 12] {
+            for boolean in [false, true] {
+                let point: Vec<_> = (0..log)
+                    .map(|i| F::from_bits(if boolean { i % 2 } else { 17 + i * 13 }))
+                    .collect();
+                let full = super::super::equality_table(&point);
+                let expected = WordWeights::Dense(&full).mapped(&map, 0);
+                for count in [0, 1, 255, 256, 257, full.len() - 1, full.len()] {
+                    if count <= full.len() {
+                        let actual = WordWeights::Prefix {
+                            point: &point,
+                            count,
+                        }
+                        .mapped(&map, 3);
+                        assert_eq!(actual, &expected[..count]);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn trace_dual_extracts_each_coordinate() {
