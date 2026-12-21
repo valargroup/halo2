@@ -20,9 +20,9 @@
     through an arbitrary payload function, and replays adaptive queries using
     ONE pad translation per simulated path. There is no extra error term
     from this permutation. The payload can include correlated product words.
-  * The expanded claim must still be transported through the real ring switch
-    and the enlarged disclosure map needs its own coverage argument. The old
-    layout's mask count or a fixed-challenge experiment cannot supply this.
+  * W375Ring.lean transports the expanded field claim through batching and
+    ring switching under explicit wiring and clear sumcheck assumptions.
+    The enlarged disclosure map still needs its own coverage argument.
 
   What the surrounding protocol must supply
   * An efficient public setup, causal query tree and finish procedure modeling
