@@ -8,7 +8,7 @@ use crate::plonk::hinoki::binary_field::{independent_products, F128 as F};
 pub(in crate::plonk::hinoki) struct ProjectedSlots<'a> {
     plan: &'a Plan,
     buffer: Vec<F>,
-    offsets: Option<Vec<usize>>,
+    offsets: Option<&'a [usize]>,
 }
 
 impl ProjectedSlots<'_> {
@@ -23,7 +23,7 @@ impl ProjectedSlots<'_> {
             .enumerate()
             .filter(|(_, block)| !block.slots.is_empty())
             .map(|(i, block)| {
-                let start = match &self.offsets {
+                let start = match self.offsets {
                     Some(offsets) => offsets[i],
                     None => self.buffer.len() - block.slots.end,
                 };
@@ -87,84 +87,59 @@ impl Plan {
         use maybe_rayon::prelude::*;
         // Bound scratch space for the two overlapping batches.
         let width = workers.min(MAX_BATCH).min(self.blocks.len());
-        let batches = self.batches(width);
+        let schedule = self.schedule(width);
+        let batches = &schedule.batches;
         let incoming = self.incoming();
-        // A short batch leaves unused lanes untouched. Size each lane for its
-        // own finished prefix plus one block's temporary registers.
-        let mut sizes = vec![(0, 0); 2 * width];
-        for (round, batch) in batches.iter().enumerate() {
-            let start = (round % 2) * width;
-            for (&i, (used, capacity)) in batch.iter().zip(&mut sizes[start..]) {
-                let block = &self.blocks[i];
-                *capacity = (*capacity).max(*used + block.work_len());
-                *used += 1 + block.slots.len();
-            }
-        }
-        let mut buffer = vec![F::ZERO; sizes.iter().map(|&(_, cap)| cap).sum()];
-        let mut offsets = vec![0; self.blocks.len()];
+        let mut buffer = vec![F::ZERO; schedule.capacities.iter().sum()];
         let mut remaining = buffer.as_mut_slice();
-        let mut lanes = Vec::with_capacity(sizes.len());
-        let mut base = 0;
-        for (_, capacity) in sizes {
+        let mut lanes = Vec::with_capacity(schedule.capacities.len());
+        for &capacity in &schedule.capacities {
             let (region, tail) = remaining.split_at_mut(capacity);
-            lanes.push((region, base));
-            base += capacity;
+            lanes.push(region);
             remaining = tail;
         }
         let (mut ready, mut next) = lanes.split_at_mut(width);
-        // Each block publishes just its cross-block weights before its
-        // scratch registers are reused. Completed slots stay in the buffer.
-        let exports: Vec<std::sync::OnceLock<Box<[F]>>> =
-            self.blocks.iter().map(|_| Default::default()).collect();
+        // Derived inputs read only earlier batches. Publish this batch's
+        // exports after its workers join, before reusing their scratch space.
+        let mut exports = vec![Box::<[F]>::default(); self.blocks.len()];
         let mut finished = Vec::with_capacity(self.blocks.len());
         let mut constant = F::ZERO;
-        let evaluate = |batch: &[usize], lanes: &mut [(&mut [F], usize)]| {
-            lanes[..batch.len()]
-                .par_iter_mut()
-                .enumerate()
-                .for_each(|(lane, (tail, _))| {
-                    let i = batch[lane];
-                    let block = &self.blocks[i];
-                    let work = &mut tail[..block.work_len()];
-                    work.fill(F::ZERO);
-                    block.evaluate(work, gate, product);
-                });
+        let evaluate = |batch: &[usize], lanes: &mut [&mut [F]]| {
+            batch.into_par_iter().zip(lanes).for_each(|(&i, tail)| {
+                let block = &self.blocks[i];
+                let work = &mut tail[..block.work_len()];
+                work.fill(F::ZERO);
+                block.evaluate(work, gate, product);
+            });
         };
-        let finish = |batch: &[usize], lanes: &mut [(&mut [F], usize)]| {
-            lanes[..batch.len()]
-                .par_iter_mut()
-                .enumerate()
-                .for_each(|(lane, (tail, _))| {
-                    let i = batch[lane];
-                    let block = &self.blocks[i];
-                    let work = &mut tail[..block.work_len()];
-                    for update in &incoming[i].derived {
-                        let weights = exports[update.source].get().expect("earlier batch");
-                        work[update.register] += weights[update.index];
-                    }
-                    block.propagate(work);
-                    let weights = &work[block.imports_start()..];
-                    exports[i]
-                        .set(weights.into())
-                        .expect("one writer per block");
-                });
+        let finish = |exports: &[Box<[F]>], batch: &[usize], lanes: &mut [&mut [F]]| {
+            batch.into_par_iter().zip(lanes).for_each(|(&i, tail)| {
+                let block = &self.blocks[i];
+                let work = &mut tail[..block.work_len()];
+                for update in &incoming[i].derived {
+                    work[update.register] += exports[update.source][update.index];
+                }
+                block.propagate(work);
+            });
         };
         evaluate(&batches[0], ready);
         for (round, batch) in batches.iter().enumerate() {
             if let Some(following) = batches.get(round + 1) {
-                crate::multicore::join(|| finish(batch, ready), || evaluate(following, next));
+                crate::multicore::join(
+                    || finish(&exports, batch, ready),
+                    || evaluate(following, next),
+                );
             } else {
-                finish(batch, ready);
+                finish(&exports, batch, ready);
             }
-            for (&i, (tail, position)) in batch.iter().zip(ready.iter_mut()) {
+            for (&i, tail) in batch.iter().zip(ready.iter_mut()) {
                 let block = &self.blocks[i];
+                exports[i] = tail[block.imports_start()..block.work_len()].into();
                 constant += tail[0];
-                offsets[i] = *position + 1;
                 let keep = 1 + block.slots.len();
                 let (output, rest) = std::mem::take(tail).split_at_mut(keep);
                 *tail = rest;
                 finished.push((i, output));
-                *position += keep;
             }
             std::mem::swap(&mut ready, &mut next);
         }
@@ -173,15 +148,14 @@ impl Plan {
         // here, once every source is available.
         finished.into_par_iter().for_each(|(i, output)| {
             for update in &incoming[i].slots {
-                let weights = exports[update.source].get().expect("completed block");
-                output[update.register] += weights[update.index];
+                output[update.register] += exports[update.source][update.index];
             }
         });
         (
             ProjectedSlots {
                 plan: self,
                 buffer,
-                offsets: Some(offsets),
+                offsets: Some(&schedule.offsets),
             },
             constant,
         )
@@ -361,7 +335,7 @@ mod tests {
         let plan = circuit.projection.as_ref().unwrap();
         // The input and both gate blocks can finish together. The derived
         // block must follow them, even when there is room in the first batch.
-        let batches = plan.batches(4);
+        let batches = &plan.schedule(4).batches;
         assert_eq!(batches[0].len(), 3);
         assert_eq!(batches[1], [1]);
         for width in [2, 4, 8] {
@@ -375,7 +349,7 @@ mod tests {
 
     #[test]
     #[cfg(feature = "multicore")]
-    fn concurrent_projections_share_schedules_but_keep_their_weights_private() {
+    fn concurrent_projections_share_schedules_and_use_separate_weights() {
         let mut builder = BinaryCircuit::builder();
         let x = builder.input().unwrap();
         let mut previous = x.clone();
@@ -399,7 +373,7 @@ mod tests {
         assert_ne!(first, second);
         assert_eq!(first, run(2, 1));
         assert_eq!(second, run(16, 123));
-        assert!(std::ptr::eq(plan.batches(4), plan.batches(4)));
+        assert!(std::ptr::eq(plan.schedule(4), plan.schedule(4)));
     }
 
     #[test]

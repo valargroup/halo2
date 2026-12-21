@@ -28,7 +28,7 @@ pub(super) struct Boundary {
 pub(in crate::plonk::hinoki) struct Plan {
     blocks: Vec<Block>,
     // Only circuit metadata is shared. Each proof owns all field elements.
-    schedules: [OnceLock<Vec<Vec<usize>>>; MAX_BATCH],
+    schedules: [OnceLock<schedule::Schedule>; MAX_BATCH],
     incoming: OnceLock<Vec<Incoming>>,
 }
 
