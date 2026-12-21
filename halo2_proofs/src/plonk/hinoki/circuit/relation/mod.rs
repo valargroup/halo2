@@ -469,6 +469,7 @@ impl Relation {
         eliminate_linear_advice: bool,
         separate_at: Option<usize>,
     ) -> Result<Self, &'static str> {
+        binary.check_alignment()?;
         let bound: BTreeSet<_> = binary.bindings.iter().map(|binding| binding.cell).collect();
         let (mut layout, aliases) = Layout::compile(data, instance_shape.as_ref(), &bound)?;
         let bindings = binary
