@@ -309,6 +309,26 @@ fn run_weights<C: Coefficient>(kind: u32, g: F, l: F, r: F) -> [C; 3] {
     }
 }
 
+// A shifted XOR run from the BLAKE adders sends the same source
+// coefficients to the rotated operands and the incoming carry. Visit
+// each source only once, even when two destinations alias. encode_runs
+// guarantees that no destination in this run is itself a source.
+#[inline(always)]
+fn propagate_word<const N: usize, C: Coefficient>(
+    work: &mut [C],
+    end: usize,
+    count: usize,
+    columns: [u32; N],
+) {
+    let starts = columns.map(|last| last as usize + 1 - count);
+    for k in 0..count {
+        let weight = work[end - count + k];
+        for start in starts {
+            work[start + k] += weight;
+        }
+    }
+}
+
 // Read the current weight only after later definitions have contributed
 // to it, including when the dependency is inside a group of four.
 #[inline(always)]
@@ -495,21 +515,45 @@ impl Block {
                     header if header & RUN != 0 => {
                         let count = code[1] as usize;
                         let (ends, rest) = code[2..].split_at((header & !RUN) as usize);
-                        let (below, tail) = work.split_at_mut(j - count);
-                        let (source, above) = tail.split_at_mut(count);
-                        for &last in ends {
-                            let end = last as usize + 1;
-                            let dest = if end <= j {
-                                &mut below[end - count..end]
-                            } else {
-                                &mut above[end - j - count..end - j]
-                            };
-                            for (dst, src) in dest.iter_mut().zip(source.iter()) {
-                                *dst += *src;
+                        match ends {
+                            &[a, b, c] => propagate_word(work, j, count, [a, b, c]),
+                            &[a, b, c, d, e, f] => {
+                                propagate_word(work, j, count, [a, b, c, d, e, f])
+                            }
+                            _ => {
+                                let (below, tail) = work.split_at_mut(j - count);
+                                let (source, above) = tail.split_at_mut(count);
+                                for &last in ends {
+                                    let end = last as usize + 1;
+                                    let dest = if end <= j {
+                                        &mut below[end - count..end]
+                                    } else {
+                                        &mut above[end - j - count..end - j]
+                                    };
+                                    for (dst, src) in dest.iter_mut().zip(source.iter()) {
+                                        *dst += *src;
+                                    }
+                                }
                             }
                         }
                         j -= count;
                         code = rest;
+                    }
+                    // Two XORs in a conditional exchange have a common mask.
+                    // Move its update past the second read only if it cannot
+                    // change that source. Keep the first operand update ordered.
+                    2 if code.len() >= 6
+                        && code[3] == 2
+                        && code[2] == code[5]
+                        && code[2] as usize != j - 2 =>
+                    {
+                        let a = work[j - 1];
+                        work[code[1] as usize] += a;
+                        let b = work[j - 2];
+                        work[code[4] as usize] += b;
+                        work[code[2] as usize] += a + b;
+                        j -= 2;
+                        code = &code[6..];
                     }
                     2 => propagate_fixed::<2, _>(&mut code, &mut j, work),
                     3 => propagate_fixed::<3, _>(&mut code, &mut j, work),
@@ -530,6 +574,74 @@ mod tests {
     use super::*;
 
     use crate::plonk::hinoki::BinaryCircuit;
+    #[test]
+    fn fused_xors_route_rotated_inputs_and_carries_like_scalar_substitution() {
+        // Include overlapping columns, an import and a carry destination
+        // immediately below the source range. Check both kinds of registers.
+        for count in [4, 7, 15, 30, 31, 62, 63] {
+            for width in [3, 6] {
+                let end = 4 * count + 1;
+                let mut page = vec![RUN | width, count];
+                page.extend_from_slice(&[end - count - 1, count, end + count - 1]);
+                if width == 6 {
+                    page.extend_from_slice(&[count + 1, 2 * count, 2 * count + 1]);
+                }
+                let b = Block {
+                    slots: 0..(3 * count) as usize,
+                    derived: 0..count as usize,
+                    gate: 0,
+                    product: 0,
+                    imports: vec![(0, 1); count as usize],
+                    gates: [].into(),
+                    definitions: [page.clone().into()].into(),
+                };
+                let mut got: Vec<_> = (0..b.work_len())
+                    .map(|i| {
+                        let x = F::from_bits((i as u128 + 1) << 48);
+                        Components([x, x * x, x + F::ONE])
+                    })
+                    .collect();
+                let mut expected = got.clone();
+                for i in 0..count {
+                    let value = expected[(end - 1 - i) as usize];
+                    for last in &page[2..] {
+                        expected[(last - i) as usize] += value;
+                    }
+                }
+                b.propagate(&mut got);
+                for (a, b) in got.iter().zip(expected) {
+                    assert_eq!(a.0, b.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn paired_xors_respect_immediate_dependencies() {
+        for (first, shared) in [(1, 2), (5, 2), (1, 5), (2, 2)] {
+            let code = [2, first, shared, 2, 3, shared];
+            let b = Block {
+                slots: 0..4,
+                derived: 0..2,
+                gate: 0,
+                product: 0,
+                imports: vec![],
+                gates: [].into(),
+                definitions: [code.to_vec().into()].into(),
+            };
+            let mut got: Vec<_> = (0..7).map(|i| F::from_bits(1 << i)).collect();
+            let mut expected = got.clone();
+            for (i, row) in code.chunks_exact(3).enumerate() {
+                let w = expected[6 - i];
+                for &dst in &row[1..] {
+                    expected[dst as usize] += w;
+                }
+            }
+            b.propagate(&mut got);
+            assert_eq!(got, expected);
+        }
+    }
+
     #[test]
     fn carry_batches_accumulate_overlapping_register_ranges() {
         // Two input streams overlap one another and the previous carry.
