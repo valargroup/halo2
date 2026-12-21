@@ -18,4 +18,4 @@ pub use circuit::binary_circuit::{
 pub use circuit::layout::CellAddress;
 pub use circuit::synthesis::{advice_column_index, CircuitLayout};
 pub use instance::{InstanceShape, InstanceValue};
-pub use proof::{HinokiKey, HinokiProof, OpeningProfile};
+pub use proof::{HinokiKey, HinokiProof, HinokiVerifier, OpeningProfile};
