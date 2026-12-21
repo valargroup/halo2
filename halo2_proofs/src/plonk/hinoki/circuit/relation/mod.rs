@@ -312,14 +312,21 @@ struct SelectionWitness {
     selectors: Vec<Var>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Coefficient(usize);
 
 impl Coefficient {
-    // Reserve the first three indices for common public coefficients.
-    // Indexing by these tags keeps a term the same size as before.
-    fn special() -> [Fp; 3] {
-        [Fp::ZERO, Fp::ONE, -Fp::ONE]
+    // Reserve indices for common public coefficients without enlarging a term.
+    const ZERO: Self = Self(0);
+    const ONE: Self = Self(1);
+    const NEG_ONE: Self = Self(2);
+
+    fn special() -> [(Self, Fp); 3] {
+        [
+            (Self::ZERO, Fp::ZERO),
+            (Self::ONE, Fp::ONE),
+            (Self::NEG_ONE, -Fp::ONE),
+        ]
     }
 }
 
@@ -626,10 +633,10 @@ impl Relation {
     }
 
     pub(in crate::plonk::hinoki) fn scaled_coefficient(&self, index: Coefficient, value: Fp) -> Fp {
-        match index.0 {
-            0 => Fp::ZERO,
-            1 => value,
-            2 => -value,
+        match index {
+            Coefficient::ZERO => Fp::ZERO,
+            Coefficient::ONE => value,
+            Coefficient::NEG_ONE => -value,
             _ => value * self.coefficient(index),
         }
     }
@@ -642,10 +649,10 @@ impl Relation {
     ) {
         for &(slot, coefficient) in &self.terms[range.clone()] {
             let word = &mut words[slot as usize];
-            match coefficient.0 {
-                0 => (),
-                1 => *word += weight,
-                2 => *word -= weight,
+            match coefficient {
+                Coefficient::ZERO => (),
+                Coefficient::ONE => *word += weight,
+                Coefficient::NEG_ONE => *word -= weight,
                 _ => *word += weight * self.coefficient(coefficient),
             }
         }
@@ -1119,9 +1126,9 @@ impl Compiler {
     fn intern_coefficient(&mut self, value: Fp) -> Coefficient {
         let coefficients = &mut self.relation.coefficients;
         if coefficients.is_empty() {
-            for special in Coefficient::special() {
-                self.coefficient_indices
-                    .insert(special.to_repr(), Coefficient(coefficients.len()));
+            for (index, special) in Coefficient::special() {
+                assert_eq!(index.0, coefficients.len());
+                self.coefficient_indices.insert(special.to_repr(), index);
                 coefficients.push(special);
             }
         }
@@ -1377,26 +1384,25 @@ mod tests {
             .any(|word| packed_satisfied(relation, &Packed { words: vec![word] }, &instance))
     }
 
-    #[test]
-    fn coefficient_shortcuts_match_field_multiplication() {
-        let mut compiler = Compiler {
-            relation: Relation::compile(&binary_data(false), None).unwrap(),
-            widths: Vec::new(),
-            sources: Vec::new(),
+    fn test_compiler(relation: Relation, width: u8) -> Compiler {
+        Compiler {
+            widths: vec![width; relation.advice_len],
+            sources: vec![None; relation.advice_len],
             views: BTreeMap::new(),
             materialized: BTreeMap::new(),
             coefficient_indices: HashMap::new(),
             packed_public: Vec::new(),
-        };
+            relation,
+        }
+    }
+
+    #[test]
+    fn coefficient_shortcuts_match_field_multiplication() {
+        let relation = Relation::compile(&binary_data(false), None).unwrap();
+        let mut compiler = test_compiler(relation, Fp::NUM_BITS as u8);
         // Encounter an ordinary coefficient before any of the reserved values.
         let coefficients = [Fp::from(7), Fp::ZERO, Fp::ONE, -Fp::ONE, -Fp::from(13)];
-        let terms = compiler.store_terms(
-            coefficients
-                .into_iter()
-                .enumerate()
-                .map(|(slot, coefficient)| (slot as Var, coefficient))
-                .collect(),
-        );
+        let terms = compiler.store_terms((0..).zip(coefficients).collect());
         let relation = &compiler.relation;
         for weight in [Fp::ZERO, Fp::ONE, -Fp::from(11)] {
             for &(slot, index) in &relation.terms[terms.clone()] {
@@ -1621,15 +1627,7 @@ mod tests {
         ] {
             let mut relation = Relation::compile(&data, None).unwrap();
             relation.factored = true;
-            let mut compiler = Compiler {
-                sources: vec![None; relation.advice_len],
-                widths: vec![Fp::NUM_BITS as u8; relation.advice_len],
-                views: BTreeMap::new(),
-                materialized: BTreeMap::new(),
-                coefficient_indices: HashMap::new(),
-                packed_public: Vec::new(),
-                relation,
-            };
+            let mut compiler = test_compiler(relation, Fp::NUM_BITS as u8);
             let inputs = std::array::from_fn(|i| {
                 let cell = (i * data.rows) as Cell;
                 compiler.read(Atom::Cell(cell)).unwrap()
@@ -1668,15 +1666,7 @@ mod tests {
         }
         let mut relation = Relation::compile(&binary_data(false), None).unwrap();
         relation.binary = builder.build();
-        let mut compiler = Compiler {
-            sources: vec![None; relation.advice_len],
-            widths: vec![1; relation.advice_len],
-            views: BTreeMap::new(),
-            materialized: BTreeMap::new(),
-            coefficient_indices: HashMap::new(),
-            packed_public: Vec::new(),
-            relation,
-        };
+        let mut compiler = test_compiler(relation, 1);
         // Four one-bit cells occupy consecutive bits. Binding the second and
         // fourth moves them behind the other two.
         for cell in 0..4 {
@@ -1701,15 +1691,7 @@ mod tests {
         }
         let mut relation = Relation::compile(&binary_data(false), None).unwrap();
         relation.binary = builder.build();
-        let mut compiler = Compiler {
-            sources: vec![None; relation.advice_len],
-            widths: vec![Fp::NUM_BITS as u8; relation.advice_len],
-            views: BTreeMap::new(),
-            materialized: BTreeMap::new(),
-            coefficient_indices: HashMap::new(),
-            packed_public: Vec::new(),
-            relation,
-        };
+        let mut compiler = test_compiler(relation, Fp::NUM_BITS as u8);
         // The canonical check of each full-width cell caches a view of each of its
         // bits. Both cells then move behind the arithmetic bits of those checks,
         // which puts the first where the second was.
