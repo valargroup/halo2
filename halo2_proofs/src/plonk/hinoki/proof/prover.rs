@@ -165,6 +165,8 @@ impl HinokiKey {
 }
 
 fn stage(name: &str) {
+    #[cfg(hinoki_paged)]
+    (crate::plonk::hinoki::lowmem::paged().stage)(name);
     #[cfg(feature = "std")]
     if std::env::var_os("HALO2_FULL_BITZ_TRACE").is_some() {
         let ns = std::time::SystemTime::now()

@@ -2,8 +2,6 @@
 //! Reduction to three distinct, freshly sampled 64-bit primes makes a
 //! false equality depend on all three primes dividing the same residual.
 
-use core::cmp::Ordering;
-
 use ff::{Field, PrimeField};
 use pasta_curves::pallas::Base as Fp;
 
@@ -101,13 +99,19 @@ impl Canonical {
         });
         debug_assert_eq!(carry, 0);
         let mut borrow = false;
-        let reduced = core::array::from_fn(|i| {
+        let reduced: [u64; 4] = core::array::from_fn(|i| {
             let (difference, first) = doubled[i].overflowing_sub(modulus.0[i]);
             let (difference, second) = difference.overflowing_sub(u64::from(borrow));
             borrow = first || second;
             difference
         });
-        Self(if borrow { doubled } else { reduced })
+        // Ledger: chosen word by word, under a mask the compiler cannot see through. The value
+        // is one the verifier has too. But a choice between the two arrays became a read from
+        // one address or the other at `s` and `z`, which the leak check cannot tell from a secret.
+        let mask = core::hint::black_box(0u64.wrapping_sub(u64::from(borrow)));
+        Self(core::array::from_fn(|i| {
+            reduced[i] ^ ((reduced[i] ^ doubled[i]) & mask)
+        }))
     }
 }
 
@@ -190,6 +194,14 @@ impl Sum {
         self.0[4] += carry as u64;
     }
 
+    /// Adds `value` when `bit` is set, and zero when it is not.
+    ///
+    /// Ledger: the bit is a witness bit, so it masks the value and takes no branch.
+    pub(in crate::plonk::hinoki) fn add_if(&mut self, bit: bool, value: Canonical) {
+        let mask = 0u64.wrapping_sub(u64::from(bit));
+        self.add(Canonical(value.0.map(|word| word & mask)));
+    }
+
     fn times(value: Canonical, multiple: u64) -> Self {
         let mut sum = Self::default();
         let mut carry = 0u128;
@@ -210,14 +222,23 @@ impl Sum {
             candidate.add(target);
             candidate
         };
-        let mut lo = 0;
-        let mut hi = bound + 1;
-        while lo + 1 < hi {
-            let mid = (lo + hi) / 2;
-            match at(mid).0.iter().rev().cmp(self.0.iter().rev()) {
-                Ordering::Greater => hi = mid,
-                _ => lo = mid,
+        // Ledger: built from the top bit down, with the same steps whatever the sum, which is
+        // secret. The original's binary search took a path that followed it. Both find the
+        // largest quotient within the bound whose product does not exceed the sum.
+        let mut lo = 0u64;
+        for bit in (0..u64::BITS - bound.leading_zeros()).rev() {
+            let candidate = lo | 1 << bit;
+            // Whether the sum is below the candidate's product: the borrow of their
+            // difference.
+            let product = at(candidate);
+            let mut borrow = 0u64;
+            for (&sum, &word) in self.0.iter().zip(&product.0) {
+                let (difference, first) = sum.overflowing_sub(word);
+                let (_, second) = difference.overflowing_sub(borrow);
+                borrow = u64::from(first | second);
             }
+            let within = u64::from(candidate <= bound) & (borrow ^ 1);
+            lo |= (1 << bit) & 0u64.wrapping_sub(within);
         }
         (at(lo) == *self).then_some(lo)
     }

@@ -4,6 +4,7 @@
 mod trace_packing;
 
 use crate::multicore::prelude::*;
+use crate::plonk::hinoki::zeros;
 use alloc::{vec, vec::Vec};
 
 use crate::multicore::TheBestReduce;
@@ -158,7 +159,7 @@ fn bit_sumcheck_dense(
         }
         if let Some(tables) = &mut combined {
             packed = (point.len() <= PACKED_ROW_ROUNDS)
-                .then(|| BitLinearMap::new(&equality_table(&point)).0.remove(0));
+                .then(|| BitLinearMap::new(&equality_table(&point)).first_table());
             for table in tables {
                 table.advance(
                     challenge,
@@ -264,25 +265,19 @@ fn bit_sumcheck_lowmem(
     };
 
     // Pass 1: M[b][c] = sum over blocks of W(block, b) * w(block, c).
-    let mut low = vec![[F::ZERO; 256]; BLOCK];
-    let mut high = vec![[F::ZERO; 256]; BLOCK];
-    visit_all(&mut |address, weight| {
-        let b = address & (BLOCK - 1);
-        let bits = pattern(address);
-        low[b][bits & 0xff] += weight;
-        high[b][bits >> 8] += weight;
-    });
-    // On the heap, like `low` and `high`, to keep this frame small on a device.
+    //
+    // Ledger: summed straight into M, a whole row for each weight, in place of 128 KB of
+    // accumulators indexed by the witness pattern. A device that pages its memory out shows
+    // its host which pages it reads, so the witness must not choose them.
+    let select =
+        |bit: usize, value: F| F::from_bits(value.bits() & 0u128.wrapping_sub(bit as u128));
     let mut m = vec![[F::ZERO; BLOCK]; BLOCK];
-    for b in 0..BLOCK {
-        for byte in 0..256 {
-            for bit in set_bits(byte as u128) {
-                m[b][bit] += low[b][byte];
-                m[b][8 + bit] += high[b][byte];
-            }
+    visit_all(&mut |address, weight| {
+        let bits = pattern(address);
+        for (c, entry) in m[address & (BLOCK - 1)].iter_mut().enumerate() {
+            *entry += select(bits >> c & 1, weight);
         }
-    }
-    drop((low, high));
+    });
 
     let mut point = Vec::with_capacity(shape.log_bits());
     for j in 0..ACCUMULATED_ROUNDS {
@@ -317,17 +312,9 @@ fn bit_sumcheck_lowmem(
     let mut folded: Vec<Option<Vec<F>>> = vec![None; shape.columns()];
     visit_all(&mut |address, weight| {
         let row = address & row_mask;
-        folded[address >> rows_log].get_or_insert_with(|| vec![F::ZERO; shape.rows() / BLOCK])
+        folded[address >> rows_log].get_or_insert_with(|| zeros(shape.rows() / BLOCK))
             [row / BLOCK] += eq[row % BLOCK] * weight;
     });
-    let lookup = |offset: usize| -> Vec<F> {
-        (0..256)
-            .map(|byte: usize| {
-                set_bits(byte as u128).fold(F::ZERO, |sum, bit| sum + eq[offset + bit])
-            })
-            .collect()
-    };
-    let (low, high) = (lookup(0), lookup(8));
     let (mut weights_tables, mut witness_tables): (Vec<_>, Vec<_>) = folded
         .into_iter()
         .enumerate()
@@ -335,8 +322,9 @@ fn bit_sumcheck_lowmem(
             let table = table?;
             let values = (0..shape.rows() / BLOCK)
                 .map(|block| {
+                    // Ledger: summed bit by bit, not looked up by the pattern, as in pass 1.
                     let bits = pattern((column << rows_log) | (block * BLOCK));
-                    low[bits & 0xff] + high[bits >> 8]
+                    (0..BLOCK).fold(F::ZERO, |sum, c| sum + select(bits >> c & 1, eq[c]))
                 })
                 .collect::<Vec<_>>();
             Some(((column, table), values))
@@ -399,10 +387,12 @@ fn folded_rows_factored(shape: Shape, point: &[F], witness: &Packed) -> Vec<F> {
         .chunks_exact(words)
         .map(|column| {
             let mut sums = vec![F::ZERO; high.len()];
+            // Ledger: every row's weight is read, and masked by its witness bit. The original
+            // read the weights of the set bits only.
             for (i, &bits) in column.iter().enumerate() {
-                for bit in set_bits(u128::from(bits)) {
+                for bit in 0..64 {
                     let row = i * 64 + bit;
-                    sums[row >> split] += low[row & (low.len() - 1)];
+                    sums[row >> split] += low[row & (low.len() - 1)].masked(bits >> bit & 1 != 0);
                 }
             }
             sums.iter()
@@ -588,7 +578,7 @@ impl<'a> RowWitness<'a> {
 }
 
 fn combine_columns(shape: Shape, weights: &[F], witness: &Packed) -> Vec<F> {
-    let mut values = vec![F::ZERO; shape.rows()];
+    let mut values = zeros(shape.rows());
     let words = shape.rows() / 64;
     for (column, &weight) in weights
         .iter()
@@ -693,7 +683,7 @@ mod tests {
                 point.push(challenge);
                 bind(&mut dense, challenge);
                 bind(&mut weights, challenge);
-                let lookup = BitLinearMap::new(&equality_table(&point)).0.remove(0);
+                let lookup = BitLinearMap::new(&equality_table(&point)).first_table();
                 packed.advance(
                     challenge,
                     (point.len() == PACKED_ROW_ROUNDS).then_some(&lookup),

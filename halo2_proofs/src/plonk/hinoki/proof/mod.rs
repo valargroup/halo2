@@ -12,7 +12,8 @@ pub(super) mod reductions;
 mod tests;
 mod verifier;
 
-use alloc::{vec, vec::Vec};
+use crate::plonk::hinoki::zeros;
+use alloc::vec::Vec;
 use core::fmt;
 
 use ff::{Field, PrimeField};
@@ -176,7 +177,7 @@ impl HinokiKey {
     fn batch(&self, instance: &[&[Fp]], transcript: &mut Blake3Transcript) -> Batch {
         let relation = &self.relation;
         let (equations, coordinate_mix) = sample_eq(transcript, arity(relation.equations.len()));
-        let mut words = vec![Fp::ZERO; relation.slots.len()];
+        let mut words: Vec<Fp> = zeros(relation.slots.len());
         let mut constant = Fp::ZERO;
         for (equation, &weight) in relation.equations.iter().zip(&equations) {
             let value = relation.coefficient(equation.constant);

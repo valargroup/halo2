@@ -1,6 +1,7 @@
 //! Interleaved Reed–Solomon encoding on binary subspaces and BLAKE3
 //! multiproofs. A Merkle leaf contains all lanes at a single evaluation point.
 
+use crate::plonk::hinoki::zeros;
 use alloc::{vec, vec::Vec};
 #[cfg(feature = "std")]
 use std::sync::Mutex;
@@ -125,17 +126,22 @@ impl Code {
 
     /// [`Self::commit_salted`] keeping only the tree above the coset roots.
     /// Queried cosets are encoded and hashed again when opened.
+    ///
+    /// Ledger: a message the page cache can't hold keeps its cosets instead. Encoding one
+    /// again costs two page reads for each of its pages, and keeping it costs nothing more:
+    /// its pages were written out while it was encoded.
     fn commit_salted_roots(self, message: &[F], seed: Hash) -> Oracle {
         let log = self.message_log - self.lanes_log;
         let cosets = self.positions() >> log;
-        let source = RowSource::Salted {
-            message: message.to_vec(),
-            seed,
-        };
+        let keep = size_of_val(message) > CACHE_BYTES / 2;
         let mut roots = Vec::with_capacity(cosets);
+        let mut kept = Vec::new();
         for coset in 0..cosets {
-            let (_, levels) = coset_subtree(self, &source, coset);
+            let (rows, levels) = coset_subtree(self, message, &seed, coset, keep);
             roots.push(levels.last().unwrap()[0]);
+            if keep {
+                kept.push((rows, levels));
+            }
         }
         let mut levels = vec![Vec::new(); log];
         levels.push(roots);
@@ -144,9 +150,13 @@ impl Code {
         }
         Oracle {
             code: self,
-            source,
+            source: RowSource::Salted {
+                message: if keep { Vec::new() } else { message.to_vec() },
+                seed,
+            },
             levels,
             lower: log,
+            cosets: kept,
             opened: Mutex::new(None),
         }
     }
@@ -253,6 +263,24 @@ impl NovelBasis {
         output
     }
 
+    /// The entries of [`Self::scaled_at`] in order, each worked out when it is asked for.
+    ///
+    /// Ledger: for a table that a device would page out as it is built and back in for each
+    /// use. An entry costs one multiplication either way.
+    pub(super) fn walk(&self, log: usize, point: F, weight: F) -> BasisWalk {
+        let mut factors = Vec::with_capacity(log);
+        let mut value = point;
+        for i in 0..log {
+            factors.push(value * self.inverses[i]);
+            value *= value + self.normalizers[i];
+        }
+        BasisWalk {
+            factors,
+            products: vec![weight; log + 1],
+            index: 0,
+        }
+    }
+
     fn subspace(&self, i: usize, mut point: F) -> F {
         for &norm in &self.normalizers[..i] {
             point *= point + norm;
@@ -276,9 +304,9 @@ impl NovelBasis {
             .collect()
     }
 
-    fn evaluate_coset(&self, values: &mut [F], lanes: usize, mut offset: F, twiddles: &[Vec<F>]) {
-        let shifts: Vec<_> = self
-            .normalizers
+    /// What a coset's offset adds to each stage's twiddles.
+    fn shifts(&self, mut offset: F) -> Vec<F> {
+        self.normalizers
             .iter()
             .zip(&self.inverses)
             .map(|(&norm, &inverse)| {
@@ -286,16 +314,40 @@ impl NovelBasis {
                 offset *= offset + norm;
                 shift
             })
-            .collect();
+            .collect()
+    }
 
+    fn evaluate_coset(&self, values: &mut [F], lanes: usize, offset: F, twiddles: &[Vec<F>]) {
+        Self::stages(
+            values,
+            lanes,
+            &self.shifts(offset),
+            twiddles,
+            twiddles.len(),
+            0,
+        );
+    }
+
+    /// The stages below `top` on `values`, which are block `index` of the blocks stage
+    /// `top - 1` works in.
+    fn stages(
+        values: &mut [F],
+        lanes: usize,
+        shifts: &[F],
+        twiddles: &[Vec<F>],
+        top: usize,
+        index: usize,
+    ) {
         // Combine consecutive butterflies so each four-lane group is read
         // once per two stages. The cosets share the twiddles by linearity.
-        let mut stages = (0..twiddles.len()).rev();
+        let mut stages = (0..top).rev();
         while let Some(i) = stages.next() {
             let block_width = lanes << (i + 1);
+            let first = index << (top - 1 - i);
             if let Some(j) = stages.next() {
                 let n = block_width / 4;
                 for (k, block) in values.chunks_exact_mut(block_width).enumerate() {
+                    let k = first + k;
                     let high = twiddles[i][k] + shifts[i];
                     let low_left = twiddles[j][2 * k] + shifts[j];
                     let low_right = twiddles[j][2 * k + 1] + shifts[j];
@@ -314,7 +366,10 @@ impl NovelBasis {
                     }
                 }
             } else {
-                for (block, &twiddle) in values.chunks_exact_mut(block_width).zip(&twiddles[i]) {
+                for (block, &twiddle) in values
+                    .chunks_exact_mut(block_width)
+                    .zip(&twiddles[i][first..])
+                {
                     let (low, high) = block.split_at_mut(block_width / 2);
                     let twiddle = twiddle + shifts[i];
                     for (a, b) in low.iter_mut().zip(high) {
@@ -325,7 +380,149 @@ impl NovelBasis {
             }
         }
     }
+
+    /// [`Self::evaluate_coset`] of `message`, handing `visit` runs of finished rows in order,
+    /// each with its first row. Returns the rows, unless the message is small and `keep` does
+    /// not ask for them.
+    ///
+    /// Ledger: ordered for a device that pages its memory through a cache of `CACHE_BYTES`.
+    /// Copying the message and running every stage over all of it is some six passes over
+    /// memory the cache can't hold. Here the top stages are one pass, which takes a column of
+    /// the message at a time and writes it to its places in the coset. The stages below them
+    /// run on one block at a time while it is in the cache, where `visit` can hash it. A
+    /// message of half the cache or less stays in it, so each block is worked out from it in
+    /// a buffer, and the coset is stored only on request.
+    fn encode_coset(
+        &self,
+        message: &[F],
+        lanes: usize,
+        offset: F,
+        twiddles: &[Vec<F>],
+        keep: bool,
+        mut visit: impl FnMut(usize, &[F]),
+    ) -> Vec<F> {
+        let log = twiddles.len();
+        let shifts = self.shifts(offset);
+        let resident = size_of_val(message) <= CACHE_BYTES / 2;
+        let budget = if resident {
+            CACHE_BYTES / 8
+        } else {
+            CACHE_BYTES / 2
+        };
+        // Blocks of at least four rows, which is what the leaf hash takes.
+        let fit = (budget / size_of::<F>() / lanes).max(4).ilog2() as usize;
+        let top = fit.max(log.saturating_sub(TOP_RADIX_LOG)).min(log);
+        let len = lanes << top;
+        let mut local = [F::ZERO; 1 << TOP_RADIX_LOG];
+        let local = &mut local[..1 << (log - top)];
+        // The top stages on column `k`: on the element of each block that is `k` into it.
+        let column = |k: usize, local: &mut [F]| {
+            for (value, block) in local.iter_mut().zip(message.chunks_exact(len)) {
+                *value = block[k];
+            }
+            for i in (top..log).rev() {
+                let width = 2 << (i - top);
+                for (block, &twiddle) in local.chunks_exact_mut(width).zip(&twiddles[i]) {
+                    let (low, high) = block.split_at_mut(width / 2);
+                    let twiddle = twiddle + shifts[i];
+                    for (a, b) in low.iter_mut().zip(high) {
+                        *a += *b * twiddle;
+                        *b += *a;
+                    }
+                }
+            }
+        };
+        if resident {
+            let mut rows = Vec::with_capacity(if keep { message.len() } else { 0 });
+            let mut block = zeros(len);
+            for index in 0..local.len() {
+                for (k, value) in block.iter_mut().enumerate() {
+                    column(k, local);
+                    *value = local[index];
+                }
+                Self::stages(&mut block, lanes, &shifts, twiddles, top, index);
+                visit(index << top, &block);
+                if keep {
+                    rows.extend_from_slice(&block);
+                }
+            }
+            return rows;
+        }
+        // Not zeroed first: that would write every page out once more. And written a page of
+        // each block at a time, which the device does without reading the page first.
+        const RUN: usize = PAGE_BYTES / size_of::<F>();
+        let mut rows: Vec<F> = Vec::with_capacity(message.len());
+        let mut runs = [[F::ZERO; RUN]; 1 << TOP_RADIX_LOG];
+        let mut k = 0;
+        while k < len {
+            let run = (RUN - (rows.as_ptr() as usize / size_of::<F>() + k) % RUN).min(len - k);
+            for at in 0..run {
+                column(k + at, local);
+                for (values, &value) in runs.iter_mut().zip(local.iter()) {
+                    values[at] = value;
+                }
+            }
+            for (index, values) in runs[..local.len()].iter().enumerate() {
+                // SAFETY: `index * len + k + run` is at most the capacity, since `k + run` is
+                // at most the block length and there are `local.len()` blocks.
+                #[allow(unsafe_code)]
+                unsafe {
+                    rows.as_mut_ptr()
+                        .add(index * len + k)
+                        .copy_from_nonoverlapping(values.as_ptr(), run);
+                }
+            }
+            k += run;
+        }
+        // SAFETY: the loop wrote elements `index * len..(index + 1) * len` of every block,
+        // which is all of them.
+        #[allow(unsafe_code)]
+        unsafe {
+            rows.set_len(message.len())
+        };
+        for (index, block) in rows.chunks_exact_mut(len).enumerate() {
+            Self::stages(block, lanes, &shifts, twiddles, top, index);
+            visit(index << top, block);
+        }
+        rows
+    }
 }
+
+/// See [`NovelBasis::walk`].
+pub(super) struct BasisWalk {
+    /// What bit `i` of an entry's index multiplies the entry by.
+    factors: Vec<F>,
+    /// `products[i]` is the weight times the factors of the last entry's index bits from `i`
+    /// up, so `products[0]` is the last entry.
+    products: Vec<F>,
+    index: usize,
+}
+
+impl Iterator for BasisWalk {
+    type Item = F;
+
+    fn next(&mut self) -> Option<F> {
+        if self.index >> self.factors.len() != 0 {
+            return None;
+        }
+        if self.index != 0 {
+            // The bits below the lowest set bit are clear and the ones above it are the last
+            // entry's.
+            let bit = self.index.trailing_zeros() as usize;
+            let value = self.products[bit + 1] * self.factors[bit];
+            self.products[..=bit].fill(value);
+        }
+        self.index += 1;
+        Some(self.products[0])
+    }
+}
+
+// Ledger: the page cache `encode_coset` plans for and the size of its pages, and the most
+// blocks its top pass takes a column from at once. The pass reads a page of each and writes a
+// page of each. Other sizes on the device cost speed, not correctness.
+const CACHE_BYTES: usize = 16 << 10;
+const PAGE_BYTES: usize = 256;
+const TOP_RADIX_LOG: usize = 4;
 
 const NODE_DOMAIN: &str = "Halo2 BitZ codeword Merkle node v1";
 #[cfg(test)]
@@ -362,11 +559,23 @@ fn hash_salted_leaves(codeword: &[F], salts: &[Hash], lanes: usize, leaves: &mut
         batch::salted_leaves(codeword, salts, lanes, leaves);
         return;
     }
+    #[cfg(not(hinoki_paged))]
     codeword
         .par_chunks_exact(lanes)
         .zip(salts.into_par_iter())
         .zip(leaves.par_iter_mut())
         .for_each(|((row, salt), leaf)| *leaf = hash_salted_leaf(row, salt));
+    // A paged device: one hasher, made here and reset for each row. A clone of the shared one
+    // for each row copies its 2 KB, which is more pages than the row it hashes.
+    #[cfg(hinoki_paged)]
+    {
+        let mut hash = blake3::Hasher::new_derive_key(SALTED_LEAF_DOMAIN);
+        for ((row, salt), leaf) in codeword.chunks_exact(lanes).zip(salts).zip(leaves) {
+            hash.reset();
+            hash.update(salt);
+            *leaf = hash_row(&mut hash, row);
+        }
+    }
 }
 
 fn hash_parents(children: &[Hash]) -> Vec<Hash> {
@@ -378,10 +587,24 @@ fn hash_parents(children: &[Hash]) -> Vec<Hash> {
     if children.len().is_multiple_of(8) {
         return batch::parents(children);
     }
-    children
+    #[cfg(not(hinoki_paged))]
+    return children
         .par_chunks_exact(2)
         .map(|pair| hash_node(&pair[0], &pair[1]))
-        .collect()
+        .collect();
+    // A paged device: one hasher for all the pairs, as in `hash_salted_leaves`.
+    #[cfg(hinoki_paged)]
+    {
+        let mut hash = blake3::Hasher::new_derive_key(NODE_DOMAIN);
+        children
+            .chunks_exact(2)
+            .map(|pair| {
+                hash.reset();
+                hash.update(&pair[0]);
+                *hash.update(&pair[1]).finalize().as_bytes()
+            })
+            .collect()
+    }
 }
 
 #[cfg(all(
@@ -461,16 +684,17 @@ fn hash_node(left: &Hash, right: &Hash) -> Hash {
 
 #[cfg(test)]
 fn hash_leaf(row: &[F]) -> Hash {
-    hash_row(LEAF_HASHER.clone(), row)
+    hash_row(&mut LEAF_HASHER.clone(), row)
 }
 
 pub(super) fn hash_salted_leaf(row: &[F], salt: &Hash) -> Hash {
     let mut hash = SALTED_LEAF_HASHER.clone();
     hash.update(salt);
-    hash_row(hash, row)
+    hash_row(&mut hash, row)
 }
 
-fn hash_row(mut hash: blake3::Hasher, row: &[F]) -> Hash {
+/// The hash of what `hash` has taken so far, followed by `row`.
+fn hash_row(hash: &mut blake3::Hasher, row: &[F]) -> Hash {
     let mut bytes = [0; 256];
     for fields in row.chunks(16) {
         for (&value, dst) in fields.iter().zip(bytes.chunks_exact_mut(16)) {
@@ -496,36 +720,41 @@ pub(super) struct Oracle {
     levels: Vec<Vec<Hash>>,
     // Levels below this one are not stored. Openings encode their cosets again.
     lower: usize,
+    // Ledger: each coset's rows and tree, where `commit_salted_roots` kept them.
+    cosets: Vec<(Vec<F>, Vec<Vec<Hash>>)>,
     // Siblings found while regenerating rows, for the following `open`.
     opened: Mutex<Option<(Vec<usize>, Vec<Hash>)>>,
 }
 
 /// Encode one coset of a salted commitment and hash its subtree, returning
-/// the coset's rows and every tree level from its leaves to its root.
-fn coset_subtree(code: Code, source: &RowSource, coset: usize) -> (Vec<F>, Vec<Vec<Hash>>) {
-    let (message, seed) = match source {
-        RowSource::Salted { message, seed } => (message, seed),
-        #[cfg(test)]
-        RowSource::Encoded(_) => unreachable!("salted commitment"),
-    };
+/// the coset's rows and every tree level from its leaves to its root. The rows
+/// are as [`NovelBasis::encode_coset`] returns them for `keep`.
+fn coset_subtree(
+    code: Code,
+    message: &[F],
+    seed: &Hash,
+    coset: usize,
+    keep: bool,
+) -> (Vec<F>, Vec<Vec<Hash>>) {
     let log = code.message_log - code.lanes_log;
     let rows_per_coset = 1 << log;
+    let lanes = code.lanes();
     let basis = NovelBasis::new(log);
     let twiddles = basis.twiddles(log);
     let first_row = coset * rows_per_coset;
-    let mut block = message.clone();
-    basis.evaluate_coset(
-        &mut block,
-        code.lanes(),
-        F::from_bits(first_row as u128),
-        &twiddles,
-    );
-    let mut salts = vec![[0; 32]; rows_per_coset];
+    let mut salts = Vec::new();
     let mut stream = blake3::Hasher::new_keyed(seed).finalize_xof();
-    stream.set_position((first_row * size_of::<Hash>()) as u64);
-    stream.fill(salts.as_flattened_mut());
-    let mut leaves = vec![[0; 32]; rows_per_coset];
-    hash_salted_leaves(&block, &salts, code.lanes(), &mut leaves);
+    let mut leaves = Vec::with_capacity(rows_per_coset);
+    let mut hashed = Vec::new();
+    let offset = F::from_bits(first_row as u128);
+    let block = basis.encode_coset(message, lanes, offset, &twiddles, keep, |row, rows| {
+        salts.resize(rows.len() / lanes, [0; 32]);
+        stream.set_position(((first_row + row) * size_of::<Hash>()) as u64);
+        stream.fill(salts.as_flattened_mut());
+        hashed.resize(salts.len(), [0; 32]);
+        hash_salted_leaves(rows, &salts, lanes, &mut hashed);
+        leaves.extend_from_slice(&hashed);
+    });
     let mut levels = vec![leaves];
     while levels.last().unwrap().len() > 1 {
         levels.push(hash_parents(levels.last().unwrap()));
@@ -544,6 +773,7 @@ impl Oracle {
             source,
             levels,
             lower: 0,
+            cosets: Vec::new(),
             opened: Mutex::new(None),
         }
     }
@@ -576,8 +806,20 @@ impl Oracle {
         let mut rows = vec![F::ZERO; positions.len() * lanes];
         let mut cosets: Vec<usize> = positions.iter().map(|&p| p >> log).collect();
         cosets.dedup();
+        let (message, seed) = match &self.source {
+            RowSource::Salted { message, seed } => (message, seed),
+            #[cfg(test)]
+            RowSource::Encoded(_) => unreachable!("salted commitment"),
+        };
         for coset in cosets {
-            let (block, levels) = coset_subtree(self.code, &self.source, coset);
+            let encoded;
+            let (block, levels) = match self.cosets.get(coset) {
+                Some(kept) => kept,
+                None => {
+                    encoded = coset_subtree(self.code, message, seed, coset, true);
+                    &encoded
+                }
+            };
             for (i, &position) in positions.iter().enumerate() {
                 if position >> log == coset {
                     let row = position & ((1 << log) - 1);

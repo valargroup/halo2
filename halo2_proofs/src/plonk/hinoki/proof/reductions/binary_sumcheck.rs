@@ -15,7 +15,9 @@ use crate::plonk::hinoki::{
     BinaryCircuit,
 };
 
-use super::sumcheck::{arity, dot_round, fold_dot_round};
+use super::sumcheck::{arity, fold_dot_round};
+#[cfg(hinoki_paged)]
+use crate::plonk::hinoki::lowmem::paged;
 
 #[cfg(test)]
 fn product_sum(left: &[Gf], right: &[Gf]) -> Gf {
@@ -81,10 +83,16 @@ pub(in crate::plonk::hinoki) fn masked_circuit<'a>(
         claim.add_scaled(&quadratic, x * (Gf::ONE + x));
         point.push(x);
         coefficients = if round == 0 {
-            tables = source.as_ref().map(|source| ProductTables::new(source, x));
-            tables.as_ref().map(|tables| tables.packed_round(&point))
+            tables = source.as_ref().map(ProductTables::new);
+            tables
+                .as_ref()
+                .zip(source.as_ref())
+                .map(|(tables, source)| tables.streamed_round(source, x))
         } else {
-            tables.as_mut().map(|tables| tables.fold(&point))
+            tables
+                .as_mut()
+                .zip(source.as_ref())
+                .map(|(tables, source)| tables.fold(source, &point))
         };
     }
     let clear = source.as_ref().map(|source| {
@@ -93,7 +101,7 @@ pub(in crate::plonk::hinoki) fn masked_circuit<'a>(
                 let ([left, _], [right, _]) = source.pair(0);
                 [if left { Gf::ONE } else { Gf::ZERO }, right]
             },
-            |tables| tables.terminal(&point),
+            |tables| tables.terminal(source, &point),
         )
     });
     drop(tables);
@@ -127,16 +135,29 @@ struct GateWeights {
     lo: Vec<Gf>,
     hi: Vec<Gf>,
     split: usize,
+    /// The point the table is of, which a paged device's host needs for
+    /// [`StreamedProjection`].
+    #[cfg(hinoki_paged)]
+    point: Vec<Gf>,
 }
 
 impl GateWeights {
     fn factored(point: &[Gf]) -> Self {
-        let split = point.len().div_ceil(2);
+        // A paged device takes a low table of 1 KB. A walk over the gates goes round the
+        // low table once for each entry of the high one, and halves of equal size are
+        // more than its page cache holds, so each round would read it all again.
+        let split = if cfg!(hinoki_paged) {
+            point.len().min(6)
+        } else {
+            point.len().div_ceil(2)
+        };
         let (lo, hi) = point.split_at(split);
         Self {
             lo: eq_table(lo),
             hi: eq_table(hi),
             split,
+            #[cfg(hinoki_paged)]
+            point: point.to_vec(),
         }
     }
 
@@ -160,9 +181,11 @@ impl ProductSource<'_> {
         let mut right = [Gf::ZERO; 2];
         for (lane, operand) in self.operands[2 * pair..].iter().take(2).enumerate() {
             left[lane] = operand[0];
-            if operand[1] {
-                right[lane] = self.weights.at(self.gates[2 * pair + lane] as usize);
-            }
+            // Ledger: the weight is always computed, and masked by the operand bit.
+            right[lane] = self
+                .weights
+                .at(self.gates[2 * pair + lane] as usize)
+                .masked(operand[1]);
         }
         (left, right)
     }
@@ -172,9 +195,9 @@ impl ProductSource<'_> {
             .into_par_iter()
             .map(|pair| {
                 let ([a0, a1], [b0, b1]) = self.pair(pair);
-                let c0 = if a0 { b0 } else { Gf::ZERO };
-                let at_one = if a1 { b1 } else { Gf::ZERO };
-                let c2 = if a0 ^ a1 { b0 + b1 } else { Gf::ZERO };
+                let c0 = b0.masked(a0);
+                let at_one = b1.masked(a1);
+                let c2 = (b0 + b1).masked(a0 ^ a1);
                 [c0 + at_one, c0, c2]
             })
             .the_best_reduce(
@@ -187,6 +210,12 @@ impl ProductSource<'_> {
 
 /// Keep the original left bits packed through three challenges. The folded
 /// values then depend on at most eight bits and share one lookup table.
+///
+/// Ledger: the right values are tabulated from the second challenge on, a quarter of the
+/// table the original built at the first one. That table is a megabyte for this circuit, and
+/// a device wrote it out, read it back for its round and read it once more to fold it. Here
+/// the round after the first challenge works the values out from the source again, and each
+/// pass that writes a table also sums the round over it.
 struct ProductTables {
     left_bits: Vec<u8>,
     left: Vec<Gf>,
@@ -196,7 +225,7 @@ struct ProductTables {
 impl ProductTables {
     const PACKED_ROUNDS: usize = 3;
 
-    fn new(source: &ProductSource<'_>, at: Gf) -> Self {
+    fn new(source: &ProductSource<'_>) -> Self {
         let left_bits = source
             .operands
             .chunks(8)
@@ -207,86 +236,129 @@ impl ProductTables {
                     .fold(0, |byte, (i, operand)| byte | (u8::from(operand[0]) << i))
             })
             .collect();
-        let right = (0..source.operands.len().div_ceil(2))
-            .into_par_iter()
-            .map(|pair| {
-                let (_, [lo, hi]) = source.pair(pair);
-                interpolate(lo, hi, at)
-            })
-            .collect();
         Self {
             left_bits,
             left: Vec::new(),
-            right,
+            right: Vec::new(),
         }
     }
 
-    fn lookup(point: &[Gf]) -> [Gf; 256] {
-        let mut table = [Gf::ZERO; 256];
-        for (i, weight) in eq_table(point).into_iter().enumerate() {
-            let width = 1 << i;
-            for mask in 0..width {
-                table[width + mask] = table[mask] + weight;
-            }
+    /// The right value of pair `pair` bound at the first challenge `at`, which is zero past
+    /// the last pair.
+    fn bound(source: &ProductSource<'_>, pair: usize, at: Gf) -> Gf {
+        if pair < source.operands.len().div_ceil(2) {
+            let (_, [lo, hi]) = source.pair(pair);
+            interpolate(lo, hi, at)
+        } else {
+            Gf::ZERO
         }
-        table
     }
 
-    fn packed_left(&self, index: usize, rounds: usize, lookup: &[Gf; 256]) -> Gf {
+    /// The fold of the `1 << rounds` left bits of entry `index` by `eq`, the equality table of
+    /// the challenges so far.
+    ///
+    /// Ledger: summed bit by bit under a mask, where the original looked the bits up in a
+    /// table of 256 folds.
+    fn packed_left(&self, index: usize, rounds: usize, eq: &[Gf]) -> Gf {
         let offset = index << rounds;
-        let mask = (1 << (1 << rounds)) - 1;
-        let byte = usize::from(self.left_bits[offset / 8]);
-        lookup[(byte >> (offset % 8)) & mask]
+        let bits = usize::from(self.left_bits[offset / 8]) >> (offset % 8);
+        eq.iter().enumerate().fold(Gf::ZERO, |sum, (i, &weight)| {
+            sum + weight.masked(bits >> i & 1 != 0)
+        })
     }
 
-    fn packed_round(&self, point: &[Gf]) -> [Gf; 2] {
-        let lookup = Self::lookup(point);
+    /// The round over `len` right values, `right(i)` being value `i`, with the left values
+    /// packed under `rounds` challenges whose equality table is `eq`.
+    fn packed_round(
+        &self,
+        len: usize,
+        rounds: usize,
+        eq: &[Gf],
+        mut right: impl FnMut(usize) -> Gf,
+    ) -> [Gf; 2] {
         let mut constant = ProductSum::default();
         let mut quadratic = ProductSum::default();
-        for (pair, right) in self.right.chunks(2).enumerate() {
-            let a0 = self.packed_left(2 * pair, point.len(), &lookup);
-            let (a1, b1) = if let Some(&b1) = right.get(1) {
-                (self.packed_left(2 * pair + 1, point.len(), &lookup), b1)
+        for pair in 0..len.div_ceil(2) {
+            let a0 = self.packed_left(2 * pair, rounds, eq);
+            let b0 = right(2 * pair);
+            let (a1, b1) = if 2 * pair + 1 < len {
+                (
+                    self.packed_left(2 * pair + 1, rounds, eq),
+                    right(2 * pair + 1),
+                )
             } else {
                 (Gf::ZERO, Gf::ZERO)
             };
-            constant.add(a0, right[0]);
-            quadratic.add(a0 + a1, right[0] + b1);
+            constant.add(a0, b0);
+            quadratic.add(a0 + a1, b0 + b1);
         }
         [constant.sum(), quadratic.sum()]
     }
 
-    fn fold(&mut self, point: &[Gf]) -> [Gf; 2] {
+    /// The round after the first challenge `at`, with the right values from the source.
+    fn streamed_round(&self, source: &ProductSource<'_>, at: Gf) -> [Gf; 2] {
+        let len = source.operands.len().div_ceil(2);
+        self.packed_round(len, 1, &eq_table(&[at]), |pair| {
+            Self::bound(source, pair, at)
+        })
+    }
+
+    fn fold(&mut self, source: &ProductSource<'_>, point: &[Gf]) -> [Gf; 2] {
         let at = *point.last().expect("a folding challenge");
         if point.len() > Self::PACKED_ROUNDS {
             return fold_dot_round(&mut self.left, &mut self.right, at);
         }
-        let len = self.right.len();
-        for i in 0..len.div_ceil(2) {
+        let lookup = eq_table(point);
+        if point.len() < Self::PACKED_ROUNDS {
+            // The second challenge: the table starts here, from the source.
+            let len = source.operands.len().div_ceil(2).div_ceil(2);
+            let mut right = Vec::with_capacity(len);
+            let round = self.packed_round(len, point.len(), &lookup, |i| {
+                let lo = Self::bound(source, 2 * i, point[0]);
+                let hi = Self::bound(source, 2 * i + 1, point[0]);
+                right.push(interpolate(lo, hi, at));
+                right[i]
+            });
+            self.right = right;
+            return round;
+        }
+        // The last packed challenge: fold the right values, unpack the left ones beside them
+        // and take the round over both, as `dot_round` would.
+        let len = self.right.len().div_ceil(2);
+        let mut left = Vec::with_capacity(len);
+        let mut constant = ProductSum::default();
+        let mut quadratic = ProductSum::default();
+        for i in 0..len {
             let lo = self.right[2 * i];
             let hi = self.right.get(2 * i + 1).copied().unwrap_or(Gf::ZERO);
             self.right[i] = interpolate(lo, hi, at);
+            left.push(self.packed_left(i, point.len(), &lookup));
+            if i % 2 == 1 {
+                constant.add(left[i - 1], self.right[i - 1]);
+                quadratic.add(left[i] + left[i - 1], self.right[i] + self.right[i - 1]);
+            } else if i + 1 == len {
+                constant.add(left[i], self.right[i]);
+                quadratic.add(left[i], self.right[i]);
+            }
         }
-        self.right.truncate(len.div_ceil(2));
-        if point.len() == Self::PACKED_ROUNDS {
-            let lookup = Self::lookup(point);
-            self.left = (0..self.right.len())
-                .map(|i| self.packed_left(i, point.len(), &lookup))
-                .collect();
-            self.left_bits = Vec::new();
-            dot_round(&self.left, &self.right)
-        } else {
-            self.packed_round(point)
-        }
+        self.right.truncate(len);
+        self.left = left;
+        self.left_bits = Vec::new();
+        [constant.sum(), quadratic.sum()]
     }
 
-    fn terminal(&self, point: &[Gf]) -> [Gf; 2] {
+    fn terminal(&self, source: &ProductSource<'_>, point: &[Gf]) -> [Gf; 2] {
         let left = if point.len() < Self::PACKED_ROUNDS {
-            self.packed_left(0, point.len(), &Self::lookup(point))
+            self.packed_left(0, point.len(), &eq_table(point))
         } else {
             self.left[0]
         };
-        [left, self.right[0]]
+        // After one challenge there is no table yet.
+        let right = match self.right.first() {
+            Some(&right) => right,
+            None => Self::bound(source, 0, point[0]),
+        };
+        [left, right]
     }
 }
 
@@ -535,6 +607,170 @@ impl<'a> BindingWeights<'a> {
     }
 }
 
+#[cfg(hinoki_paged)]
+/// The secret point a paged device checks its host's projection weights at.
+///
+/// A slot's weight is its gate's weight, if a gate writes it, plus the weight of every form it
+/// is a wire of. A form's weight is its gate's, its product's or, for the form of a derived
+/// wire, that wire's own weight. So the weights of the slots and of the derived wires are the
+/// one solution of a linear equation for each of them, which a reverse walk of the schedule
+/// solves while holding the weights of the wires still in use. The host does that walk, and
+/// the device checks every equation at once: it multiplies each by a secret random number and
+/// sums them, which needs one forward read of the schedule and no table of wires.
+///
+/// The number for wire `n` is the entry `n` of the equality table of a secret point, with the
+/// derived wires numbered after the slots. Those entries are linearly independent polynomials
+/// in the point, so wrong weights pass for at most one point in 2^128 over the count of the
+/// point's coordinates. The host never sees the point: the device stops if the check fails, and
+/// uses the weights only in sealed memory until it has passed.
+struct WeightCheck {
+    /// Equality tables of the point's coordinates: the low six, the next six and the rest.
+    low: Vec<Gf>,
+    middle: Vec<Gf>,
+    high: Vec<Gf>,
+    /// The bit that numbers a derived wire.
+    derived: u32,
+    /// The slots' weights summed with their numbers, which every later pass must match.
+    digest: Gf,
+}
+
+#[cfg(hinoki_paged)]
+impl WeightCheck {
+    /// A check for a circuit of `slots` slots and `derived` derived wires.
+    fn new(slots: usize, derived: usize) -> Self {
+        let bits = slots.max(derived).next_power_of_two().ilog2() as usize;
+        // The point is the device's own randomness, which its host never sees.
+        let mut seed = [0; 32];
+        let device =
+            crate::plonk::hinoki::lowmem::device().expect("a paged build proves for a device");
+        assert!(
+            (device.fill_random)(&mut seed),
+            "the weight check needs randomness"
+        );
+        let mut stream = blake3::Hasher::new_keyed(&seed).finalize_xof();
+        let point = (0..(bits + 1).max(12))
+            .map(|_| {
+                let mut bytes = [0; 16];
+                stream.fill(&mut bytes);
+                Gf::from_bytes(bytes)
+            })
+            .collect::<Vec<_>>();
+        Self {
+            low: eq_table(&point[..6]),
+            middle: eq_table(&point[6..12]),
+            high: eq_table(&point[12..]),
+            derived: 1 << bits,
+            digest: Gf::ZERO,
+        }
+    }
+}
+
+#[cfg(hinoki_paged)]
+/// A sum of coefficients times the secret numbers of their wires.
+///
+/// A wire's number is `low[n % 64] * middle[n / 64 % 64] * high[n / 4096]`. The sum is kept by
+/// `n / 64` in a small direct-mapped table, each entry multiplied by its other two factors
+/// when it leaves, since a schedule returns to the same few blocks of wires many times.
+struct RandomSum<'a> {
+    check: &'a WeightCheck,
+    keys: [u32; 64],
+    sums: [Gf; 64],
+    total: Gf,
+}
+
+#[cfg(hinoki_paged)]
+impl<'a> RandomSum<'a> {
+    fn new(check: &'a WeightCheck) -> Self {
+        Self {
+            check,
+            keys: [u32::MAX; 64],
+            sums: [Gf::ZERO; 64],
+            total: Gf::ZERO,
+        }
+    }
+
+    /// Moves an entry of the table into the total.
+    fn flush(&mut self, entry: usize) {
+        let key = self.keys[entry];
+        if key != u32::MAX {
+            let upper = self.check.middle[entry] * self.check.high[(key >> 6) as usize];
+            self.total += core::mem::take(&mut self.sums[entry]) * upper;
+        }
+    }
+
+    /// Adds `coefficient` times the number of `wire`, a slot or a derived wire with its tag.
+    fn add(&mut self, wire: u32, coefficient: Gf) {
+        use crate::plonk::hinoki::lowmem::compact::DERIVED;
+        let node = if wire & DERIVED != 0 {
+            wire & !DERIVED | self.check.derived
+        } else {
+            wire
+        };
+        let entry = (node >> 6 & 63) as usize;
+        if self.keys[entry] != node >> 6 {
+            self.flush(entry);
+            self.keys[entry] = node >> 6;
+        }
+        self.sums[entry] += coefficient * self.check.low[(node & 63) as usize];
+    }
+
+    /// Adds `coefficient` times the number of each of `wires`.
+    fn spread(&mut self, wires: &[u32], coefficient: Gf) {
+        for &wire in wires {
+            self.add(wire, coefficient);
+        }
+    }
+
+    fn finish(mut self) -> Gf {
+        for entry in 0..self.keys.len() {
+            self.flush(entry);
+        }
+        self.total
+    }
+}
+
+#[cfg(hinoki_paged)]
+/// One of the host's two files of weights, read in order.
+struct WeightStream {
+    /// The device's `read_weights`.
+    read: fn(bool, usize, &mut [u8]),
+    derived: bool,
+    offset: usize,
+    end: usize,
+    buffer: Vec<u8>,
+    at: usize,
+}
+
+#[cfg(hinoki_paged)]
+impl WeightStream {
+    /// Weights to a request, which is what the device and its host exchange in one message.
+    const BUFFER: usize = 17 * 16;
+
+    /// The stream of the `count` weights of the slots, or of the derived wires.
+    fn new(derived: bool, count: usize) -> Self {
+        Self {
+            read: paged().read_weights,
+            derived,
+            offset: 0,
+            end: 16 * count,
+            buffer: Vec::with_capacity(Self::BUFFER),
+            at: 0,
+        }
+    }
+
+    fn next(&mut self) -> Gf {
+        if self.at == self.buffer.len() {
+            let len = Self::BUFFER.min(self.end - self.offset);
+            self.buffer.resize(len, 0);
+            (self.read)(self.derived, self.offset, &mut self.buffer);
+            self.offset += len;
+            self.at = 0;
+        }
+        self.at += 16;
+        Gf::from_bytes(self.buffer[self.at - 16..self.at].try_into().unwrap())
+    }
+}
+
 /// The binary projection kept as the circuit and its weights. Each pass
 /// regenerates the slot coefficients with a reverse walk.
 pub(in crate::plonk::hinoki) struct StreamedProjection<'a> {
@@ -542,6 +778,9 @@ pub(in crate::plonk::hinoki) struct StreamedProjection<'a> {
     placement: &'a SeparatedBinary,
     bindings: BindingWeights<'a>,
     scale: Gf,
+    /// Set by the first pass, which asks the host for the weights and checks them.
+    #[cfg(hinoki_paged)]
+    check: core::cell::RefCell<Option<WeightCheck>>,
 }
 
 impl StreamedProjection<'_> {
@@ -551,6 +790,7 @@ impl StreamedProjection<'_> {
 
     /// Visit the scaled weight of every packed address the projection
     /// touches. An address can be visited more than once.
+    #[cfg(not(hinoki_paged))]
     pub(in crate::plonk::hinoki) fn for_each(&self, mut visit: impl FnMut(usize, Gf)) {
         const DERIVED: u32 = 1 << 31;
         let relation = self.evaluation.relation;
@@ -620,6 +860,89 @@ impl StreamedProjection<'_> {
             debug_assert_eq!(key & DERIVED, 0, "derived wires are defined in the walk");
             emit(key, weight);
         });
+        self.bindings
+            .apply(|bit, weight| visit(bit, weight * scale));
+    }
+
+    /// [`StreamedProjection::for_each`] with the weights from the device's host,
+    /// which is sent the challenges they depend on. The first pass checks
+    /// them: see [`WeightCheck`].
+    #[cfg(hinoki_paged)]
+    pub(in crate::plonk::hinoki) fn for_each(&self, mut visit: impl FnMut(usize, Gf)) {
+        use crate::plonk::hinoki::lowmem::compact::{Step, DERIVED};
+        let relation = self.evaluation.relation;
+        let weights = &self.evaluation.gate_weights;
+        let products = &self.evaluation.product_weights;
+        let eta = self.evaluation.eta;
+        let scale = self.scale;
+        let mut emit = |slot: u32, weight: Gf| {
+            if weight != Gf::ZERO {
+                visit(self.placement.address(slot as usize), weight * scale);
+            }
+        };
+        let compact = relation
+            .compact
+            .as_ref()
+            .expect("a device key's schedule is compact");
+        let mut check = self.check.borrow_mut();
+        let first = check.is_none();
+        if first {
+            let mut request = vec![weights.point.len() as u8, products.point.len() as u8];
+            request.extend((compact.bits as u32).to_le_bytes());
+            request.extend((compact.derived as u32).to_le_bytes());
+            for x in weights.point.iter().chain(&products.point).chain([&eta]) {
+                request.extend(x.to_bytes());
+            }
+            (paged().request_weights)(&request);
+            *check = Some(WeightCheck::new(compact.bits, compact.derived));
+        }
+        let check = check.as_mut().unwrap();
+        let mut equations = RandomSum::new(check);
+        if first {
+            let mut derived = WeightStream::new(true, compact.derived);
+            compact.for_each_forward(|steps, step| match step {
+                Step::Gate {
+                    index,
+                    output,
+                    linear,
+                    factors,
+                } => {
+                    let weight = weights.at(index as usize);
+                    equations.add(output, weight);
+                    equations.spread(steps.wires(linear), weight);
+                    if let Some((product, left, right)) = factors {
+                        let product_weight = products.at(product as usize);
+                        equations.spread(steps.wires(left), product_weight);
+                        equations.spread(steps.wires(right), product_weight * (eta * weight));
+                    }
+                }
+                Step::Derived { index, form } => {
+                    // The stream is in the order of the derived wires, as the schedule is.
+                    let weight = derived.next();
+                    equations.add(index | DERIVED, weight);
+                    equations.spread(steps.wires(form), weight);
+                }
+                Step::Addition { .. } => {}
+            });
+        }
+        let equations = equations.finish();
+        let mut digest = RandomSum::new(check);
+        let mut slots = WeightStream::new(false, compact.bits);
+        for slot in 0..compact.bits as u32 {
+            let weight = slots.next();
+            digest.add(slot, weight);
+            emit(slot, weight);
+        }
+        let digest = digest.finish();
+        if first {
+            assert!(
+                equations + digest == Gf::ZERO,
+                "the host's weights are wrong"
+            );
+            check.digest = digest;
+        } else {
+            assert!(digest == check.digest, "the host's weights changed");
+        }
         self.bindings
             .apply(|bit, weight| visit(bit, weight * scale));
     }
@@ -737,6 +1060,8 @@ fn project<'a>(
                 placement,
                 bindings,
                 scale: Gf::ONE,
+                #[cfg(hinoki_paged)]
+                check: core::cell::RefCell::new(None),
             },
             target,
         ));
@@ -821,6 +1146,7 @@ fn project<'a>(
 
 #[cfg(test)]
 mod tests {
+    use super::super::sumcheck::dot_round;
     use super::*;
     use crate::plonk::hinoki::BinaryCircuitBuilder;
 
@@ -962,18 +1288,21 @@ mod tests {
                 let mut left = left;
                 let mut right = right;
                 let mut point = vec![Gf::from_bits(0x9c3)];
-                let mut tables = ProductTables::new(&source, point[0]);
+                let mut tables = ProductTables::new(&source);
                 fold_dot_round(&mut left, &mut right, point[0]);
-                assert_eq!(tables.packed_round(&point), dot_round(&left, &right));
+                assert_eq!(
+                    tables.streamed_round(&source, point[0]),
+                    dot_round(&left, &right)
+                );
                 while left.len() > 1 {
                     let at = [Gf::ZERO, Gf::ONE, Gf::from_bits(0x913a)][point.len() % 3];
                     point.push(at);
                     assert_eq!(
-                        tables.fold(&point),
+                        tables.fold(&source, &point),
                         fold_dot_round(&mut left, &mut right, at)
                     );
                 }
-                assert_eq!(tables.terminal(&point), [left[0], right[0]]);
+                assert_eq!(tables.terminal(&source, &point), [left[0], right[0]]);
             }
         }
     }

@@ -15,7 +15,8 @@ use self::{
     beep::PackedClaim,
     commitment::{Hash, Oracle},
 };
-use alloc::{boxed::Box, vec, vec::Vec};
+use crate::plonk::hinoki::zeros;
+use alloc::{boxed::Box, vec::Vec};
 
 use super::{
     binary_field::{dot, equality_table, F128 as F},
@@ -332,7 +333,7 @@ impl Opening<'_> {
             layout.circuit?,
             prover,
         )?;
-        let mut coefficients = vec![F::ZERO; layout.gkr_words()];
+        let mut coefficients = zeros(layout.gkr_words());
         coefficients.append(&mut claim.mask_weights);
         claim.mask_weights = coefficients;
         Some(Some(claim))
@@ -594,36 +595,36 @@ impl Exchange<'_> {
     }
 }
 
-/// Lookup tables for a binary linear form in groups of eight coefficients.
-struct BitLinearMap(Vec<[F; 256]>);
+/// A binary linear form over bit masks.
+///
+/// Ledger: summed coefficient by coefficient under a mask, where the original looked each mask
+/// byte up in a 4 KB table. Masks are often witness bits, and a device that pages its memory
+/// out shows its host which table pages it reads. The tables also never fit the page cache.
+struct BitLinearMap(Vec<F>);
 
 impl BitLinearMap {
     fn new(coefficients: &[F]) -> Self {
-        Self(
-            coefficients
-                .chunks(8)
-                .map(|bits| {
-                    let mut table = [F::ZERO; 256];
-                    for (i, &bit) in bits.iter().enumerate() {
-                        let n = 1 << i;
-                        for j in 0..n {
-                            table[j + n] = table[j] + bit;
-                        }
-                    }
-                    // The short final group has no coefficients for higher bits.
-                    for i in (1 << bits.len())..table.len() {
-                        table[i] = table[i % (1 << bits.len())];
-                    }
-                    table
-                })
-                .collect(),
-        )
+        Self(coefficients.to_vec())
     }
 
+    /// The sum of the coefficients that `mask` selects, starting `offset` bytes into the form.
     fn at(&self, offset: usize, mask: &[u8]) -> F {
-        mask.iter()
-            .zip(&self.0[offset..])
-            .fold(F::ZERO, |sum, (&byte, table)| sum + table[byte as usize])
+        let coefficients = self.0.get(8 * offset..).unwrap_or(&[]);
+        let mut sum = 0;
+        for (i, coefficient) in coefficients.iter().take(8 * mask.len()).enumerate() {
+            let bit = u128::from(mask[i / 8] >> (i % 8) & 1);
+            sum ^= coefficient.bits() & 0u128.wrapping_sub(bit);
+        }
+        F::from_bits(sum)
+    }
+
+    /// The original's table for the first eight coefficients, which the dense prover indexes.
+    fn first_table(&self) -> [F; 256] {
+        let mut table = [F::ZERO; 256];
+        for index in 0..256usize {
+            table[index] = self.at(0, &[index as u8]);
+        }
+        table
     }
 }
 

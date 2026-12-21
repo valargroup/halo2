@@ -61,6 +61,7 @@ pub(in crate::plonk::hinoki) enum Step {
     },
 }
 
+#[cfg(any(not(hinoki_paged), feature = "device-key"))]
 /// The buffers one walk of the schedule reuses for each chunk it decodes.
 #[derive(Default)]
 struct Scratch {
@@ -130,6 +131,403 @@ impl core::fmt::Debug for CompactBinary {
             .field("chunks", &self.chunks.len())
             .field("bytes", &self.heap_bytes())
             .finish_non_exhaustive()
+    }
+}
+
+// Ledger: the walks read the schedule as a stream of whole steps that the host expanded
+// beforehand (see `CompactBinary::expand`), and hold one step at a time. Decoding a chunk needs
+// 40 to 100 KB for its steps and wires, which a device that pages its memory out would write
+// to its host and read back for each of the three walks.
+//
+// The stream is a sequence of records, each led by a varint whose low bits say what it is:
+//
+// - A gate, a product gate or a derivation: the low two bits are the step's tag less one, and
+//   the rest is its first form's constant bit and then its length. The form's wires follow. A
+//   product gate has two more forms, each a varint of its length and constant bit, then wires.
+// - An addition (low three bits 3): its output, width, carry width and operand count, then its
+//   bits as runs. A run's varint holds whether it is of slots, a constant's value or whether
+//   the slots are inverted, and from the third bit its length. A run of slots then gives the
+//   distance of its first slot below the output, and each next bit is the next slot.
+// - A repeat (low three bits 7): the fourth bit is the period less one, and the rest a count.
+//   Each of the next `count` steps has the wires of the step `period` back among those that
+//   were not additions, at the same distances from its own counters.
+//
+// A slot wire is its distance below the step's reference: a gate's output, or for a derivation
+// the last slot written. A derived wire is its distance below the count of derived wires so
+// far. No step carries its counters: gates, products and derived wires are numbered in order,
+// and a gate writes the slot after the last one written. Where a gate writes another slot, an
+// addition of no bits comes before it with that slot as its output.
+
+/// Bytes of a step stream held at a time, one read from the host.
+#[cfg(hinoki_paged)]
+const STREAM_BUFFER: usize = 240;
+/// The low bits of a repeat record.
+#[cfg(any(hinoki_paged, feature = "device-key"))]
+const REPEAT: u64 = 7;
+
+/// A step a repeat can copy: its tag, forms and wires, and the reference and derived count its
+/// wires were read against.
+#[cfg(hinoki_paged)]
+#[derive(Default)]
+struct Recent {
+    tag: u8,
+    forms: [(bool, u32); 3],
+    wires: Vec<u32>,
+    reference: u32,
+    base: u32,
+}
+
+/// A step stream from the host, read in order.
+#[cfg(hinoki_paged)]
+struct StepStream {
+    offset: usize,
+    len: usize,
+    /// The device's `read_steps`.
+    read: fn(usize, &mut [u8]),
+    buffer: Vec<u8>,
+    at: usize,
+    gate: u32,
+    product: u32,
+    derived: u32,
+    last_output: u32,
+    /// The last two steps that were not additions, the later one first.
+    recent: [Recent; 2],
+    /// Steps left in a repeat, and whether its period is two.
+    repeat: u64,
+    alternate: bool,
+}
+
+#[cfg(hinoki_paged)]
+impl StepStream {
+    fn new() -> Self {
+        let device = super::paged();
+        Self {
+            offset: 0,
+            len: (device.steps_len)(),
+            read: device.read_steps,
+            buffer: Vec::with_capacity(STREAM_BUFFER),
+            at: 0,
+            gate: 0,
+            product: 0,
+            derived: 0,
+            last_output: 0,
+            recent: Default::default(),
+            repeat: 0,
+            alternate: false,
+        }
+    }
+
+    fn byte(&mut self) -> u8 {
+        if self.at == self.buffer.len() {
+            let len = STREAM_BUFFER.min(self.len - self.offset);
+            self.buffer.resize(len, 0);
+            (self.read)(self.offset, &mut self.buffer);
+            self.offset += len;
+            self.at = 0;
+        }
+        self.at += 1;
+        self.buffer[self.at - 1]
+    }
+
+    fn varint(&mut self) -> u64 {
+        let mut value = 0;
+        let mut shift = 0;
+        loop {
+            let byte = self.byte();
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte < 0x80 {
+                return value;
+            }
+            shift += 7;
+        }
+    }
+
+    /// An addition, after its record's first varint, with its bits in `steps`.
+    fn addition(&mut self, steps: &mut Steps) -> Step {
+        let [output, width, carry_width, operands] = [(); 4].map(|()| self.varint() as u32);
+        let mut left = width * operands;
+        while left != 0 {
+            let run = self.varint();
+            let len = (run >> 2) as u32;
+            if run & 1 == 0 {
+                steps
+                    .bits
+                    .extend((0..len).map(|_| Bit::Constant(run & 2 != 0)));
+            } else {
+                let first = (i64::from(output) - unzigzag(self.varint())) as u32;
+                steps.bits.extend((0..len).map(|i| Bit::Witness {
+                    slot: first + i,
+                    inverted: run & 2 != 0,
+                }));
+            }
+            left -= len;
+        }
+        self.last_output = output + width + carry_width - 1;
+        Step::Addition {
+            output,
+            width,
+            carry_width,
+            operands,
+            start: 0,
+        }
+    }
+
+    /// The next step, decoded into `steps` alone, or `None` at the end of the stream.
+    fn next(&mut self, steps: &mut Steps) -> Option<Step> {
+        steps.clear();
+        let mut head = 0;
+        if self.repeat == 0 {
+            if self.at == self.buffer.len() && self.offset == self.len {
+                return None;
+            }
+            head = self.varint();
+            if head & 7 == u64::from(ADDITION - 1) {
+                return match self.addition(steps) {
+                    // The writer's note of where the next gate's slot is.
+                    Step::Addition { width: 0, .. } => self.next(steps),
+                    addition => Some(addition),
+                };
+            }
+            if head & 7 == REPEAT {
+                self.alternate = head & 8 != 0;
+                self.repeat = head >> 4;
+            } else {
+                self.recent.swap(0, 1);
+                self.recent[0].tag = (head & 3) as u8 + 1;
+            }
+        }
+        let repeated = self.repeat != 0;
+        if repeated {
+            self.repeat -= 1;
+            if self.alternate {
+                self.recent.swap(0, 1);
+            }
+        }
+        let tag = self.recent[0].tag;
+        let reference = self.last_output + u32::from(tag != DERIVATION);
+        let base = self.derived;
+        let mut step = core::mem::take(&mut self.recent[0]);
+        if repeated {
+            let moved = [
+                reference.wrapping_sub(step.reference),
+                base.wrapping_sub(step.base),
+            ];
+            for wire in &mut step.wires {
+                *wire = wire.wrapping_add(moved[(*wire >> 31) as usize]);
+            }
+        } else {
+            step.wires.clear();
+            let mut header = head >> 2;
+            for form in 0..if tag == PRODUCT_GATE { 3 } else { 1 } {
+                if form != 0 {
+                    header = self.varint();
+                }
+                step.forms[form] = (header & 1 != 0, (header >> 1) as u32);
+                for _ in 0..header >> 1 {
+                    let value = self.varint();
+                    step.wires.push(if value & 1 != 0 {
+                        (base - 1 - (value >> 1) as u32) | DERIVED
+                    } else {
+                        (i64::from(reference) - unzigzag(value >> 1)) as u32
+                    });
+                }
+            }
+        }
+        step.reference = reference;
+        step.base = base;
+        steps.wires.extend_from_slice(&step.wires);
+        let mut start = 0;
+        let forms = step.forms.map(|(constant, len)| {
+            start += len;
+            Form {
+                constant,
+                start: start - len,
+                len,
+            }
+        });
+        self.recent[0] = step;
+        Some(if tag == DERIVATION {
+            self.derived += 1;
+            Step::Derived {
+                index: base,
+                form: forms[0],
+            }
+        } else {
+            self.gate += 1;
+            self.last_output = reference;
+            let factors = (tag == PRODUCT_GATE).then(|| {
+                self.product += 1;
+                (self.product - 1, forms[1], forms[2])
+            });
+            Step::Gate {
+                index: self.gate - 1,
+                output: reference,
+                linear: forms[0],
+                factors,
+            }
+        })
+    }
+}
+
+/// Writes the stream a paged build's `StepStream` reads, a step at a time.
+#[cfg(feature = "device-key")]
+#[derive(Default)]
+struct StepWriter {
+    out: Vec<u8>,
+    gate: u32,
+    product: u32,
+    derived: u32,
+    last_output: u32,
+    /// The records of the last two steps that were not additions, the later one first.
+    recent: [Vec<u8>; 2],
+    /// A repeat not written yet: its count, and whether its period is two.
+    repeat: u64,
+    alternate: bool,
+}
+
+#[cfg(feature = "device-key")]
+impl StepWriter {
+    /// Writes the repeat that is waiting, if there is one.
+    fn flush(&mut self) {
+        if self.repeat != 0 {
+            varint(
+                &mut self.out,
+                REPEAT | u64::from(self.alternate) << 3 | self.repeat << 4,
+            );
+            self.repeat = 0;
+        }
+    }
+
+    /// Appends a form to `record`: its length and constant, shifted over `tag` if it is the
+    /// step's first, then its wires.
+    fn form(
+        &self,
+        record: &mut Vec<u8>,
+        steps: &Steps,
+        reference: u32,
+        form: Form,
+        tag: Option<u8>,
+    ) {
+        let header = u64::from(form.len) << 1 | u64::from(form.constant);
+        varint(
+            record,
+            tag.map_or(header, |tag| header << 2 | u64::from(tag - 1)),
+        );
+        for &wire in steps.wires(form) {
+            if wire & DERIVED != 0 {
+                varint(
+                    record,
+                    u64::from(self.derived - 1 - (wire & !DERIVED)) << 1 | 1,
+                );
+            } else {
+                varint(record, zigzag(i64::from(reference) - i64::from(wire)) << 1);
+            }
+        }
+    }
+
+    /// Writes a step. The counters a step no longer carries have to run as the reader assumes.
+    fn step(&mut self, steps: &Steps, step: Step) {
+        let mut record = Vec::new();
+        match step {
+            Step::Addition {
+                output,
+                width,
+                carry_width,
+                operands,
+                start,
+            } => {
+                self.flush();
+                for value in [
+                    u32::from(ADDITION - 1),
+                    output,
+                    width,
+                    carry_width,
+                    operands,
+                ] {
+                    varint(&mut self.out, value.into());
+                }
+                let bits = &steps.bits[start as usize..][..(width * operands) as usize];
+                let continues = |pair: &[Bit]| match (pair[0], pair[1]) {
+                    (Bit::Constant(a), Bit::Constant(b)) => a == b,
+                    (
+                        Bit::Witness {
+                            slot: a,
+                            inverted: x,
+                        },
+                        Bit::Witness {
+                            slot: b,
+                            inverted: y,
+                        },
+                    ) => a + 1 == b && x == y,
+                    _ => false,
+                };
+                for run in bits.chunk_by(|&a, &b| continues(&[a, b])) {
+                    let len = (run.len() as u64) << 2;
+                    match run[0] {
+                        Bit::Constant(value) => varint(&mut self.out, len | u64::from(value) << 1),
+                        Bit::Witness { slot, inverted } => {
+                            varint(&mut self.out, len | u64::from(inverted) << 1 | 1);
+                            varint(&mut self.out, zigzag(i64::from(output) - i64::from(slot)));
+                        }
+                    }
+                }
+                self.last_output = output + width + carry_width - 1;
+                return;
+            }
+            Step::Derived { index, form } => {
+                assert_eq!(index, self.derived, "derived wires are numbered in order");
+                self.form(&mut record, steps, self.last_output, form, Some(DERIVATION));
+                self.derived += 1;
+            }
+            Step::Gate {
+                index,
+                output,
+                linear,
+                factors,
+            } => {
+                assert_eq!(index, self.gate, "gates are numbered in order");
+                if output != self.last_output + 1 {
+                    // An addition of no bits, which only says where the next slot is.
+                    self.flush();
+                    for value in [u32::from(ADDITION - 1), output, 0, 0, 0] {
+                        varint(&mut self.out, value.into());
+                    }
+                    self.last_output = output - 1;
+                }
+                let tag = if factors.is_some() {
+                    PRODUCT_GATE
+                } else {
+                    GATE
+                };
+                self.form(&mut record, steps, output, linear, Some(tag));
+                if let Some((product, left, right)) = factors {
+                    assert_eq!(product, self.product, "products are numbered in order");
+                    self.form(&mut record, steps, output, left, None);
+                    self.form(&mut record, steps, output, right, None);
+                    self.product += 1;
+                }
+                self.gate += 1;
+                self.last_output = output;
+            }
+        }
+        if self.repeat != 0 && self.recent[usize::from(self.alternate)] != record {
+            self.flush();
+        }
+        if self.repeat == 0 {
+            match self.recent.iter().position(|recent| *recent == record) {
+                Some(which) => self.alternate = which == 1,
+                None => {
+                    self.out.extend(&record);
+                    self.recent.swap(0, 1);
+                    self.recent[0] = record;
+                    return;
+                }
+            }
+        }
+        self.repeat += 1;
+        if self.alternate {
+            self.recent.swap(0, 1);
+        }
     }
 }
 
@@ -564,6 +962,26 @@ impl CompactBinary {
         out
     }
 
+    /// Puts back the frames [`CompactBinary::take_frames`] moved out. Returns
+    /// `None` when they are not laid out as this schedule's.
+    #[cfg(feature = "device-key")]
+    pub(in crate::plonk::hinoki) fn restore_frames(&mut self, frames: &[u8]) -> Option<()> {
+        let word = |at: usize| {
+            let bytes = frames.get(4 * at..4 * at + 4)?;
+            Some(u32::from_le_bytes(bytes.try_into().ok()?) as usize)
+        };
+        if word(0)? != self.chunks.len() {
+            return None;
+        }
+        let mut rest = frames.get(4 + 4 * self.chunks.len()..)?;
+        for (index, chunk) in self.chunks.iter_mut().enumerate() {
+            let len = word(1 + index)?;
+            chunk.frame = rest.get(..len)?.to_vec();
+            rest = &rest[len..];
+        }
+        rest.is_empty().then_some(())
+    }
+
     /// Gate indices of the product gates, in order.
     pub(in crate::plonk::hinoki) fn product_gates(&self) -> impl Iterator<Item = usize> + '_ {
         let mut reader = Reader::new(&self.product_gates);
@@ -574,6 +992,7 @@ impl CompactBinary {
         })
     }
 
+    #[cfg(any(not(hinoki_paged), feature = "device-key"))]
     fn decode(&self, index: usize, scratch: &mut Scratch) {
         let chunk = &self.chunks[index];
         let len = chunk.raw as usize;
@@ -707,7 +1126,24 @@ impl CompactBinary {
         }
     }
 
+    /// The schedule as the stream a paged device's walks read: every step in
+    /// evaluation order.
+    #[cfg(feature = "device-key")]
+    pub(in crate::plonk::hinoki) fn expand(&self) -> Vec<u8> {
+        let mut scratch = Scratch::default();
+        let mut writer = StepWriter::default();
+        for chunk in 0..self.chunks.len() {
+            self.decode(chunk, &mut scratch);
+            for &step in &scratch.steps.steps {
+                writer.step(&scratch.steps, step);
+            }
+        }
+        writer.flush();
+        writer.out
+    }
+
     /// Visit every step in evaluation order.
+    #[cfg(not(hinoki_paged))]
     pub(in crate::plonk::hinoki) fn for_each_forward(&self, mut visit: impl FnMut(&Steps, Step)) {
         let mut scratch = Scratch::default();
         for chunk in 0..self.chunks.len() {
@@ -719,6 +1155,7 @@ impl CompactBinary {
     }
 
     /// Visit every step in reverse evaluation order.
+    #[cfg(any(not(hinoki_paged), feature = "device-key"))]
     pub(in crate::plonk::hinoki) fn for_each_backward(&self, mut visit: impl FnMut(&Steps, Step)) {
         let mut scratch = Scratch::default();
         for chunk in (0..self.chunks.len()).rev() {
@@ -726,6 +1163,17 @@ impl CompactBinary {
             for &step in scratch.steps.steps.iter().rev() {
                 visit(&scratch.steps, step);
             }
+        }
+    }
+
+    /// Visit every step in evaluation order, from the host's step stream: see
+    /// [`StepStream`].
+    #[cfg(hinoki_paged)]
+    pub(in crate::plonk::hinoki) fn for_each_forward(&self, mut visit: impl FnMut(&Steps, Step)) {
+        let mut stream = StepStream::new();
+        let mut steps = Steps::default();
+        while let Some(step) = stream.next(&mut steps) {
+            visit(&steps, step);
         }
     }
 

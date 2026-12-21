@@ -5,6 +5,7 @@ mod split_lookup;
 
 pub(in crate::plonk::hinoki) use separated_binary::{BoundBits, SeparatedBinary};
 
+use crate::plonk::hinoki::zeros;
 use alloc::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -756,7 +757,7 @@ impl Relation {
                 )?;
             }
         }
-        let mut values = vec![Fp::ZERO; self.slots.len()];
+        let mut values = zeros(self.slots.len());
         let cell_value = |cell: Cell| {
             let index = cell as usize;
             if index < self.advice_len {

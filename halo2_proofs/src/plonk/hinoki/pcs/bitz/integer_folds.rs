@@ -31,10 +31,12 @@ pub(super) fn factored_folds(
     for row in 0..shape.rows() {
         let weight = (low[row & (low.len() - 1)] * high[row >> split]).coordinates();
         for (column, sum) in sums.iter_mut().enumerate() {
-            if (witness.words[column * words + row / 64] >> (row % 64)) & 1 != 0 {
-                sum[0] += weight[0];
-                sum[1] += weight[1];
-            }
+            // Ledger: added under a mask, with no branch on the witness bit, which would show
+            // in the pages a device asks its host for.
+            let bit = (witness.words[column * words + row / 64] >> (row % 64)) & 1;
+            let mask = 0u128.wrapping_sub(u128::from(bit));
+            sum[0] += weight[0] & mask;
+            sum[1] += weight[1] & mask;
         }
     }
     sums
@@ -275,11 +277,21 @@ pub(super) struct Powers {
     bytes: [Vec<F>; size_of::<u128>()],
 }
 
+#[cfg(not(hinoki_paged))]
 pub(super) static POWERS: LazyLock<Powers> = LazyLock::new(|| Powers {
     rows: power_tables(ROW_IMAGE_BITS, ROW_POWER_WINDOW),
     bytes: power_tables(u128::BITS as usize, u8::BITS as usize),
 });
 
+/// No tables on a paged device, which raises the generator itself: see
+/// [`Powers::at`].
+#[cfg(hinoki_paged)]
+pub(super) static POWERS: LazyLock<Powers> = LazyLock::new(|| Powers {
+    rows: core::array::from_fn(|_| Vec::new()),
+    bytes: core::array::from_fn(|_| Vec::new()),
+});
+
+#[cfg(not(hinoki_paged))]
 fn power_tables<const N: usize>(bits: usize, window_bits: usize) -> [Vec<F>; N] {
     // X generates the multiplicative group of this polynomial field.
     // The test below checks all nine prime factors of its order.
@@ -299,6 +311,7 @@ fn power_tables<const N: usize>(bits: usize, window_bits: usize) -> [Vec<F>; N] 
     })
 }
 
+#[cfg(not(hinoki_paged))]
 impl Powers {
     pub(super) fn word_image(&self, exponent: u64) -> F {
         let mask = (1 << ROW_POWER_WINDOW) - 1;
@@ -316,6 +329,22 @@ impl Powers {
             .rev()
             .skip_while(|(&byte, _)| byte == 0)
             .fold(F::ONE, |total, (&byte, table)| total * table[byte as usize])
+    }
+}
+
+#[cfg(hinoki_paged)]
+impl Powers {
+    /// See [`Powers::at`].
+    pub(super) fn word_image(&self, exponent: u64) -> F {
+        self.at(exponent.into())
+    }
+
+    /// The generator's power from the device, which has a table in its
+    /// flash. A lookup in `rows` or `bytes` is a page fault each, and `at`
+    /// takes exponents the proof announces, so its lookups would also show in
+    /// the pages the device asks its host for.
+    pub(super) fn at(&self, exponent: u128) -> F {
+        F::from_bits(crate::plonk::hinoki::binary_field::power(exponent))
     }
 }
 

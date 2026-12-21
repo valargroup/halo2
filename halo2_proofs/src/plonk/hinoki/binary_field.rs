@@ -7,12 +7,25 @@ use core::ops::{Add, AddAssign, Mul, MulAssign, Sub};
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) struct F128(u128);
 
+// SAFETY: Ledger: a u128, whose zero is the field's.
+#[allow(unsafe_code)]
+unsafe impl crate::plonk::hinoki::ZeroBytes for F128 {}
+
 impl F128 {
     pub(super) const ZERO: Self = Self(0);
     pub(super) const ONE: Self = Self(1);
 
     pub(super) const fn from_bits(value: u128) -> Self {
         Self(value)
+    }
+
+    /// `self` when `keep` is set and zero when it is not, with no branch on `keep`.
+    ///
+    /// Ledger: for values chosen by witness bits. A device that pages its memory out shows its
+    /// host which pages it touches, so a witness bit may not pick what is read or skipped.
+    #[inline]
+    pub(super) fn masked(self, keep: bool) -> Self {
+        Self::from_bits(self.bits() & 0u128.wrapping_sub(keep as u128))
     }
 
     pub(super) const fn bits(self) -> u128 {
@@ -259,7 +272,7 @@ fn carryless(a: u64, b: u64) -> u128 {
     not(any(
         all(target_arch = "aarch64", target_feature = "aes"),
         all(target_arch = "x86_64", target_feature = "pclmulqdq"),
-        all(target_arch = "arm", not(feature = "std"))
+        any(hinoki_paged, all(target_arch = "arm", not(feature = "std")))
     ))
 ))]
 #[inline]
@@ -282,12 +295,12 @@ fn carryless_portable(a: u64, b: u64) -> u128 {
 #[cfg(not(any(
     all(target_arch = "aarch64", target_feature = "aes"),
     all(target_arch = "x86_64", target_feature = "pclmulqdq"),
-    all(target_arch = "arm", not(feature = "std"))
+    any(hinoki_paged, all(target_arch = "arm", not(feature = "std")))
 )))]
 use carryless_portable as carryless;
 
 /// The reduced product of two field elements' bits.
-#[cfg(not(all(target_arch = "arm", not(feature = "std"))))]
+#[cfg(not(any(hinoki_paged, all(target_arch = "arm", not(feature = "std")))))]
 #[inline(always)]
 fn product(left: u128, right: u128) -> u128 {
     reduce_product(product_parts(F128(left), F128(right)))
@@ -297,7 +310,7 @@ fn product(left: u128, right: u128) -> u128 {
 /// device's, links from its firmware, which can make them faster on its core
 /// than [`carryless_portable`]. The firmware defines both symbols with these
 /// C signatures.
-#[cfg(all(target_arch = "arm", not(feature = "std")))]
+#[cfg(all(not(hinoki_paged), target_arch = "arm", not(feature = "std")))]
 #[allow(unsafe_code)]
 mod device {
     // The firmware returns `u128` as Rust lowers it, in four registers on Arm.
@@ -326,8 +339,68 @@ mod device {
     }
 }
 
-#[cfg(all(target_arch = "arm", not(feature = "std")))]
+#[cfg(all(not(hinoki_paged), target_arch = "arm", not(feature = "std")))]
 use device::{carryless, product};
+
+/// The same multiplies, and the generator's powers, as a paged device links
+/// them. Each call returns the lower half of its result, and
+/// `halo2_hinoki_paged_high` the upper half of the last one: a WebAssembly
+/// function returns a `u128` through memory, which such a device would write
+/// and read back for every product.
+#[cfg(hinoki_paged)]
+#[allow(unsafe_code)]
+mod paged {
+    extern "C" {
+        /// The carry-less product of `a` and `b`.
+        fn halo2_hinoki_paged_clmul64(a: u64, b: u64) -> u64;
+        /// The product of `a` and `b` in this field, each in two 64-bit
+        /// halves, low half first.
+        fn halo2_hinoki_paged_f128_mul(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> u64;
+        /// The field's generator, the polynomial X, raised to the exponent with
+        /// these halves, in constant time.
+        fn halo2_hinoki_paged_power(lo: u64, hi: u64) -> u64;
+        /// The upper half of the last result of the three above.
+        fn halo2_hinoki_paged_high() -> u64;
+    }
+
+    /// `low` with the upper half the firmware kept.
+    #[inline(always)]
+    fn with_high(low: u64) -> u128 {
+        // SAFETY: the firmware defines the symbol with this signature, and it
+        // reads and writes no memory of ours.
+        u128::from(low) | u128::from(unsafe { halo2_hinoki_paged_high() }) << 64
+    }
+
+    /// The generator raised to `exponent`, from the firmware, which has a table
+    /// in its flash. The prover's own tables are 260 KB that a paged device
+    /// would page, read at scattered places for each power.
+    #[inline(always)]
+    pub(in crate::plonk::hinoki) fn power(exponent: u128) -> u128 {
+        // SAFETY: as for `with_high`.
+        with_high(unsafe { halo2_hinoki_paged_power(exponent as u64, (exponent >> 64) as u64) })
+    }
+
+    /// The carry-less product of `a` and `b`, from the firmware.
+    #[inline(always)]
+    pub(super) fn carryless(a: u64, b: u64) -> u128 {
+        // SAFETY: as for `with_high`.
+        with_high(unsafe { halo2_hinoki_paged_clmul64(a, b) })
+    }
+
+    /// The product of `a` and `b` in this field, from the firmware.
+    #[inline(always)]
+    pub(super) fn product(a: u128, b: u128) -> u128 {
+        // SAFETY: as for `with_high`.
+        with_high(unsafe {
+            halo2_hinoki_paged_f128_mul(a as u64, (a >> 64) as u64, b as u64, (b >> 64) as u64)
+        })
+    }
+}
+
+#[cfg(hinoki_paged)]
+pub(super) use paged::power;
+#[cfg(hinoki_paged)]
+use paged::{carryless, product};
 
 pub(super) fn dot(left: &[F128], right: &[F128]) -> F128 {
     debug_assert_eq!(left.len(), right.len());

@@ -3,7 +3,8 @@
 //! the final PCS authenticates is linear in the committed words.
 
 use super::{Exchange, Shape, F, FOLD_LOG};
-use alloc::{vec, vec::Vec};
+use crate::plonk::hinoki::zeros;
+use alloc::vec::Vec;
 
 const TRIPLE_WORDS: usize = 6;
 const PRODUCT_CHECKS: usize = 4;
@@ -216,7 +217,7 @@ impl<'a> State<'a> {
         for (check, weight) in self.checks.iter().zip(batch) {
             claim.add_scaled(check, weight);
         }
-        let mut weights = vec![F::ZERO; layout.words()];
+        let mut weights = zeros(layout.words());
         for (i, w) in claim.coefficients {
             weights[i] += w;
         }

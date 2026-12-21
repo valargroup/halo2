@@ -10,8 +10,9 @@
 //! pad of every lane. A data word alone in its block would rest on a single
 //! pad, so the words below the first data word in its block are mixed too.
 
-use super::{random_fields, Hash, F};
-use alloc::{vec, vec::Vec};
+use super::{random_field, random_stream, Hash, F};
+use crate::plonk::hinoki::zeros;
+use alloc::vec::Vec;
 
 pub(super) const PAD_WORDS: usize = 2048;
 
@@ -33,17 +34,45 @@ impl Layout {
         let mut hash = blake3::Hasher::new_derive_key("Halo2 BEEP compact mixer v1");
         hash.update(seed);
         let mut stream = hash.finalize_xof();
-        let mut available = Vec::with_capacity(PAD_WORDS);
-        for lane in 0..self.final_lanes {
-            available.clear();
-            available.extend((0..PAD_WORDS).filter(|i| i % self.final_lanes != lane));
+        // Ledger: the pads a lane may still use are the ones outside it, in order, with the
+        // few that a draw has moved listed in `moved`. The original wrote all of them out as
+        // a list for every lane, 8 KB that a device's page cache had to hold beside the
+        // message while the draws swapped entries of it at random.
+        let lanes = self.final_lanes;
+        let mut moved: Vec<(usize, usize)> = Vec::new();
+        for lane in 0..lanes {
+            moved.clear();
+            let own = if lane < PAD_WORDS {
+                (PAD_WORDS - 1 - lane) / lanes + 1
+            } else {
+                0
+            };
+            let available = PAD_WORDS - own;
+            // Entry `index` of the pads outside the lane, after the draws so far.
+            let entry = |moved: &[(usize, usize)], index: usize| {
+                moved.iter().find(|entry| entry.0 == index).map_or_else(
+                    || {
+                        let offset = index % (lanes - 1);
+                        index / (lanes - 1) * lanes + offset + usize::from(offset >= lane)
+                    },
+                    |entry| entry.1,
+                )
+            };
             let first = first_block + lane;
-            for (i, pos) in (first..self.words).step_by(self.final_lanes).enumerate() {
-                let remaining = available.len().checked_sub(i).filter(|&n| n > 0)?;
+            for (i, pos) in (first..self.words).step_by(lanes).enumerate() {
+                let remaining = available.checked_sub(i).filter(|&n| n > 0)?;
                 let mut bytes = [0; 8];
                 stream.fill(&mut bytes);
                 let j = i + (u64::from_le_bytes(bytes) % remaining as u64) as usize;
-                available.swap(i, j);
+                // Swap entries `i` and `j`. No later draw reads entry `i`.
+                let pad = entry(&moved, j);
+                if j != i {
+                    let displaced = entry(&moved, i);
+                    match moved.iter_mut().find(|entry| entry.0 == j) {
+                        Some(entry) => entry.1 = displaced,
+                        None => moved.push((j, displaced)),
+                    }
+                }
                 let scale = loop {
                     let mut bytes = [0; size_of::<F>()];
                     stream.fill(&mut bytes);
@@ -52,7 +81,7 @@ impl Layout {
                         break scale;
                     }
                 };
-                mix(pos, available[i], scale);
+                mix(pos, pad, scale);
             }
         }
         Some(())
@@ -63,13 +92,19 @@ impl Layout {
         if unused.iter().any(|&word| word != F::ZERO) {
             return None;
         }
-        let mut message = random_fields(PAD_WORDS)?;
+        let mut pads = random_stream()?;
+        let mut message = Vec::with_capacity(self.words);
+        message.extend((0..PAD_WORDS).map(|_| random_field(&mut pads)));
         message.resize(self.words, F::ZERO);
         let start = self.words - self.active;
         self.visit(seed, |pos, pad, scale| {
             // Words below `start` complete a block and hold no data.
             let word = pos.checked_sub(start).map_or(F::ZERO, |i| data[i]);
-            message[pos] = word + scale * message[pad];
+            // Ledger: the pad is drawn from its place in the stream again. The mixer picks
+            // pads at random from 32 KB of them, more than a device's page cache holds, so
+            // reading one back was a page from the host nearly every time.
+            pads.set_position((pad * size_of::<F>()) as u64);
+            message[pos] = word + scale * random_field(&mut pads);
         })?;
         Some(message)
     }
@@ -80,7 +115,7 @@ impl Layout {
             return None;
         }
         let start = self.words - self.active;
-        let mut result = vec![F::ZERO; self.words];
+        let mut result = zeros(self.words);
         result[start..].copy_from_slice(weights);
         self.visit(seed, |pos, pad, scale| {
             if let Some(i) = pos.checked_sub(start) {

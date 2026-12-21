@@ -3,6 +3,7 @@
 //! Store only the prefix of each lane that differs from one.
 
 use super::{equality_table, interpolate, ProductSum, F};
+use crate::plonk::hinoki::zeros;
 use alloc::{vec, vec::Vec};
 
 pub(in crate::plonk::hinoki::pcs) struct Tree<'a> {
@@ -46,10 +47,10 @@ impl<'a> Tree<'a> {
         count: usize,
         leaves: &'a (dyn Fn(usize) -> F + Sync),
     ) -> Self {
-        let len = (0..count)
-            .rev()
-            .find(|&i| leaves(i) != F::ONE)
-            .map_or(1, |i| i + 1);
+        // Ledger: every leaf is kept. The original dropped the unit leaves at the end, and a
+        // leaf is a unit when its witness bit is clear, so the tree's size, and with it the
+        // work and the memory touched, followed secret bits.
+        let len = count.max(1);
         let leaf = len.next_power_of_two().trailing_zeros() as usize;
         let lazy = Lazy { leaf, len, leaves };
         let base = leaf.min(Self::STORED_LEVEL);
@@ -72,22 +73,70 @@ impl<'a> Tree<'a> {
         }
     }
 
-    pub(in crate::plonk::hinoki::pcs) fn new(lane: usize, mut leaves: Vec<F>) -> Self {
-        let len = leaves
-            .iter()
-            .rposition(|&v| v != F::ONE)
-            .map_or(1, |i| i + 1);
-        leaves.resize(len.next_power_of_two(), F::ONE);
-        let mut levels = vec![leaves];
+    /// A tree over `count` leaves, where `leaf` gives a leaf's value plus one, which is how
+    /// every level is stored.
+    pub(in crate::plonk::hinoki::pcs) fn new(
+        lane: usize,
+        count: usize,
+        leaf: impl Fn(usize) -> F,
+    ) -> Self {
+        // Ledger: every leaf is kept, as in `lazy`, and as there the leaf level is not padded
+        // with units to a power of two: the layers read a missing entry as a unit. Each level
+        // is written once, already offset by one. Padding the leaves, and offsetting every
+        // level in a pass of its own, each went over paged memory again.
+        //
+        // The large levels are also written in one pass, and none is read back to make the
+        // next: an entry is the product of the leaves a power of two apart, so the pass takes
+        // `FAN` such runs of leaves at a time and writes each level's entries for them.
+        const FAN: usize = 2;
+        let leaf = |i: usize| if i < count { leaf(i) } else { F::ZERO };
+        let join = |lo: F, hi: F| (lo + F::ONE) * (hi + F::ONE) + F::ONE;
+        let mut levels: Vec<Vec<F>> = vec![zeros(count.max(1))];
         while levels.last().unwrap().len() > 1 {
-            let layer = levels.last().unwrap();
-            let (lo, hi) = layer.split_at(layer.len() / 2);
-            levels.push(lo.iter().zip(hi).map(|(&lo, &hi)| lo * hi).collect());
+            levels.push(zeros(levels.last().unwrap().len().next_power_of_two() / 2));
+        }
+        if levels.len() == 1 {
+            levels[0][0] = leaf(0);
+        } else {
+            let len = levels[1].len();
+            let block = len / FAN.min(len);
+            let mut nodes = vec![F::ZERO; len / block];
+            for first in 0..block {
+                for (m, node) in nodes.iter_mut().enumerate() {
+                    let at = first + m * block;
+                    let lo = leaf(at);
+                    levels[0][at] = lo;
+                    *node = if at + len < levels[0].len() {
+                        let hi = leaf(at + len);
+                        levels[0][at + len] = hi;
+                        join(lo, hi)
+                    } else {
+                        lo
+                    };
+                    levels[1][at] = *node;
+                }
+                let mut fan = nodes.len() / 2;
+                let mut level = 2;
+                while fan > 0 {
+                    for m in 0..fan {
+                        nodes[m] = join(nodes[m], nodes[m + fan]);
+                        levels[level][first + m * block] = nodes[m];
+                    }
+                    fan /= 2;
+                    level += 1;
+                }
+            }
+            // The levels above a block's are small.
+            let done = 1 + (len / block).trailing_zeros() as usize;
+            for level in done + 1..levels.len() {
+                let (children, parents) = levels.split_at_mut(level);
+                let (lo, hi) = children[level - 1].split_at(parents[0].len());
+                for ((parent, &lo), &hi) in parents[0].iter_mut().zip(lo).zip(hi) {
+                    *parent = join(lo, hi);
+                }
+            }
         }
         levels.reverse();
-        for value in levels.iter_mut().flatten() {
-            *value += F::ONE;
-        }
         Self {
             lane,
             levels,
@@ -126,6 +175,35 @@ impl<'a> Tree<'a> {
     }
 }
 
+/// Ledger: the equality table of a point as two factors, so that a row round over a long lane
+/// does not also page through a table of the lane's length. Entry `i` is
+/// `low[i & (low.len() - 1)] * high[i >> split]`.
+struct RowWeights {
+    low: Vec<F>,
+    high: Vec<F>,
+    split: usize,
+}
+
+impl RowWeights {
+    fn new(point: &[F]) -> Self {
+        let split = point.len().div_ceil(2);
+        let (low, high) = point.split_at(split);
+        Self {
+            low: equality_table(low),
+            high: equality_table(high),
+            split,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.low.len() * self.high.len()
+    }
+
+    fn at(&self, i: usize) -> F {
+        self.low[i & (self.low.len() - 1)] * self.high[i >> self.split]
+    }
+}
+
 struct Lane {
     index: usize,
     weight: F,
@@ -138,6 +216,55 @@ impl Lane {
     fn children(&self) -> (&[F], &[F]) {
         let (left, right) = self.values.split_at(self.split);
         (&left[..self.active], &right[..right.len().min(self.active)])
+    }
+
+    /// The lane's terms of a row round's two coefficients, as [`Layer::correction`] describes
+    /// them. With `fold`, the lane is first bound at that challenge, as [`Lane::bind`] does
+    /// with twice the weights' length. Ledger: the bind and the terms share one pass, where a
+    /// pass each read every page of the lane twice.
+    fn round(&mut self, fold: Option<F>, weights: &RowWeights, send_one: bool) -> [F; 2] {
+        let half = weights.len();
+        let before = self.active;
+        if fold.is_some() {
+            self.active = before.min(2 * half);
+        }
+        let active = self.active;
+        let (left, right) = self.values.split_at_mut(self.split);
+        let kept = right.len().min(before);
+        let (left, right) = (&mut left[..before], &mut right[..kept]);
+        // The right child's entries this round. A lazy tree's leaf level, and any tree's here,
+        // omits its unit padding, which is stored as zero.
+        let stored = right.len().min(active);
+        let entry = |values: &[F], len: usize, i: usize| if i < len { values[i] } else { F::ZERO };
+        let mut terms = [ProductSum::default(), ProductSum::default()];
+        for i in 0..half.min(active) {
+            if let Some(at) = fold {
+                // The entries this step reads, each folded with the entry a table above it.
+                for values in [&mut *left, &mut *right] {
+                    for x in [i, i + half] {
+                        if x < values.len().min(2 * half) {
+                            let above = values.get(x + 2 * half).copied().unwrap_or(F::ZERO);
+                            values[x] = interpolate(values[x], above, at);
+                        }
+                    }
+                }
+            }
+            let w = weights.at(i);
+            if stored == 0 {
+                // A unit child leaves a linear polynomial.
+                let x = if send_one { i + half } else { i };
+                if x < active {
+                    terms[0].add(w, left[x]);
+                }
+            } else {
+                let (a, a_hi) = (left[i], entry(left, active, i + half));
+                let (b, b_hi) = (entry(right, stored, i), entry(right, stored, i + half));
+                let (end_a, end_b) = if send_one { (a_hi, b_hi) } else { (a, b) };
+                terms[0].add(w, end_a + end_b + end_a * end_b);
+                terms[1].add(w, (a + a_hi) * (b + b_hi));
+            }
+        }
+        terms.map(ProductSum::sum)
     }
 
     fn bind(&mut self, half: usize, at: F) {
@@ -162,6 +289,9 @@ impl Lane {
 /// difference from one. Folding a missing upper half only scales the prefix.
 pub(super) struct Layer {
     lanes: Vec<Lane>,
+    /// Ledger: the next row round's correction, when the last bind worked it out, with that
+    /// round's count of row coordinates and its `send_one`.
+    next: Option<(usize, bool, [F; 2])>,
 }
 
 impl Layer {
@@ -180,47 +310,41 @@ impl Layer {
                 }
             })
             .collect();
-        Self { lanes }
+        Self { lanes, next: None }
     }
 
     /// Add the change to the row-round coefficients from the auxiliary
     /// lanes. With only unit entries those lanes contribute one at the
     /// endpoint and zero to the quadratic coefficient.
-    pub(super) fn correction(&self, tail: &[F], send_one: bool) -> [F; 2] {
-        let row_weights = equality_table(tail);
-        let half = row_weights.len();
+    pub(super) fn correction(&mut self, tail: &[F], send_one: bool) -> [F; 2] {
+        match self.next.take() {
+            Some((bits, end, correction)) if bits == tail.len() && end == send_one => correction,
+            _ => self.round(None, tail, send_one),
+        }
+    }
+
+    /// The correction for the row round with these row coordinates, after binding every lane
+    /// at `fold` if there is one.
+    fn round(&mut self, fold: Option<F>, tail: &[F], send_one: bool) -> [F; 2] {
+        let weights = RowWeights::new(tail);
         let mut total = [ProductSum::default(), ProductSum::default()];
-        for lane in &self.lanes {
-            let (left, right) = lane.children();
-            let (lo_l, hi_l) = left.split_at(half.min(left.len()));
-            let (lo_r, hi_r) = right.split_at(half.min(right.len()));
-            let mut terms = [ProductSum::default(), ProductSum::default()];
-            if right.is_empty() {
-                // A unit child leaves a linear polynomial.
-                let endpoint = if send_one { hi_l } else { lo_l };
-                for (&w, &a) in row_weights.iter().zip(endpoint) {
-                    terms[0].add(w, a);
-                }
-            } else {
-                // A lazy tree's leaf level omits the right child's unit
-                // padding, which is stored as zero.
-                for (i, (&w, &a)) in row_weights.iter().zip(lo_l).enumerate() {
-                    let b = lo_r.get(i).copied().unwrap_or(F::ZERO);
-                    let a_hi = hi_l.get(i).copied().unwrap_or(F::ZERO);
-                    let b_hi = hi_r.get(i).copied().unwrap_or(F::ZERO);
-                    let (end_a, end_b) = if send_one { (a_hi, b_hi) } else { (a, b) };
-                    terms[0].add(w, end_a + end_b + end_a * end_b);
-                    terms[1].add(w, (a + a_hi) * (b + b_hi));
-                }
-            }
+        for lane in &mut self.lanes {
+            let terms = lane.round(fold, &weights, send_one);
             for (sum, term) in total.iter_mut().zip(terms) {
-                sum.add(lane.weight, term.sum());
+                sum.add(lane.weight, term);
             }
         }
         total.map(ProductSum::sum)
     }
 
-    pub(super) fn bind(&mut self, row_bits: usize, at: F) {
+    /// Binds row coordinate `row_bits` at `at`. `next` is the tail and `send_one` of the row
+    /// round that follows, if one does. Its correction then comes out of the same pass, and
+    /// [`Layer::correction`] hands it over.
+    pub(super) fn bind(&mut self, row_bits: usize, at: F, next: Option<(&[F], bool)>) {
+        if let Some((tail, send_one)) = next.filter(|(tail, _)| tail.len() + 1 == row_bits) {
+            self.next = Some((tail.len(), send_one, self.round(Some(at), tail, send_one)));
+            return;
+        }
         let half = 1 << row_bits;
         for lane in &mut self.lanes {
             lane.bind(half, at);

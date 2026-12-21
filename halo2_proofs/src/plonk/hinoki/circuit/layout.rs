@@ -740,11 +740,18 @@ fn propagate_narrow_words(gates: &[(usize, Expr)], widths: &mut [u8]) {
     }
 }
 
+/// The bit length of `value`.
+///
+/// Ledger: every byte is read, so the time does not follow the length of a witness value. The
+/// original stopped at the highest nonzero byte.
 pub fn bits(value: Fp) -> u8 {
-    let repr = value.to_repr();
-    repr.iter().rposition(|&byte| byte != 0).map_or(0, |i| {
-        (8 * i + (8 - repr[i].leading_zeros() as usize)) as u8
-    })
+    let mut bits = 0;
+    for (i, byte) in value.to_repr().into_iter().enumerate() {
+        let len = 8 * i + (8 - byte.leading_zeros() as usize);
+        let keep = 0usize.wrapping_sub(usize::from(byte != 0));
+        bits = (len & keep) | (bits & !keep);
+    }
+    bits as u8
 }
 
 fn high_bits(value: u64) -> u8 {

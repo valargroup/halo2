@@ -2,6 +2,7 @@
 //! carries affine expressions in the pads and reduces their checks to the
 //! same private integer opening as the witness.
 
+use crate::plonk::hinoki::zeros;
 use alloc::{vec, vec::Vec};
 use ff::{Field, PrimeField};
 use pasta_curves::pallas::Base as Fp;
@@ -317,7 +318,7 @@ impl<'a> Exchange<'a> {
                 .collect(),
         };
         let mut tables = self.pads.map(|pads| {
-            let mut a = vec![Fp::ZERO; weights.len()];
+            let mut a: Vec<Fp> = zeros(weights.len());
             let mut b = a.clone();
             for (i, &start) in starts.iter().enumerate() {
                 a[i] = pads[start];
@@ -378,7 +379,7 @@ impl<'a> Exchange<'a> {
             value.add_scaled(check, power);
             power *= eta;
         }
-        let mut weights = vec![Fp::ZERO; self.layout.words()];
+        let mut weights: Vec<Fp> = zeros(self.layout.words());
         for (i, coefficient) in value.terms {
             weights[i] += coefficient;
         }

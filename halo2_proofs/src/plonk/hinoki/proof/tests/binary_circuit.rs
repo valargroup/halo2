@@ -334,6 +334,11 @@ impl DeviceKeys {
             let (bytes, frames) = key().into_device().into_bytes_and_frames();
             let split =
                 DeviceKey::from_bytes(&bytes, device.domain()).expect("a split key reads back");
+            let whole = DeviceKey::from_bytes(&bytes, device.domain())
+                .and_then(|key| key.with_frames(&frames))
+                .expect("a split key takes its frames back");
+            assert_eq!(whole.to_bytes(), device.to_bytes());
+            assert_eq!(whole.expand_schedule(), device.expand_schedule());
             (split, split_frames(&frames))
         };
         Self {

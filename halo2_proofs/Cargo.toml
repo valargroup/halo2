@@ -141,6 +141,13 @@ device-prover = [
 ]
 # Add flags for in-development features above this line.
 
+# `--cfg hinoki_paged` builds Hinoki's device prover for a device whose memory a host
+# keeps in pages: see `plonk::hinoki::paged`. `--cfg hinoki_fixed_challenges` is for
+# tests of what such a prover shows its host, and its proofs do not verify. Neither is a
+# feature, since each replaces code rather than adding to it.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(hinoki_paged)', 'cfg(hinoki_fixed_challenges)'] }
+
 [lib]
 bench = false
 

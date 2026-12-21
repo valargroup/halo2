@@ -84,6 +84,10 @@ impl Mul for Fq {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(in crate::plonk::hinoki) struct Fq2([Fq; 2]);
 
+// SAFETY: Ledger: two u64 residues, both zero for the field's zero.
+#[allow(unsafe_code)]
+unsafe impl crate::plonk::hinoki::ZeroBytes for Fq2 {}
+
 impl Fq2 {
     pub(in crate::plonk::hinoki) const ZERO: Self = Self([Fq::ZERO; 2]);
     pub(in crate::plonk::hinoki) const ONE: Self = Self([Fq::ONE, Fq::ZERO]);
@@ -99,6 +103,12 @@ impl Fq2 {
     pub(in crate::plonk::hinoki) fn scale(self, by: u128) -> Self {
         let by = Fq::from_integer(by);
         Self(self.0.map(|coordinate| coordinate * by))
+    }
+
+    /// `self` when `bit` is 1 and zero when it is 0, without a branch on `bit`.
+    pub(in crate::plonk::hinoki) fn masked(self, bit: u64) -> Self {
+        let mask = 0u64.wrapping_sub(bit);
+        Self(self.0.map(|coordinate| Fq(coordinate.0 & mask)))
     }
 
     pub(in crate::plonk::hinoki) fn double(self) -> Self {

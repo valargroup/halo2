@@ -27,6 +27,39 @@ pub use circuit::layout::CellAddress;
 pub use circuit::synthesis::{advice_column_index, CircuitLayout};
 pub use instance::{InstanceShape, InstanceValue};
 pub use lowmem::DeviceKey;
+#[cfg(hinoki_paged)]
+pub use lowmem::PagedDevice;
 #[cfg(feature = "device-prover")]
 pub use lowmem::{Device, DeviceAdvice};
 pub use proof::{HinokiKey, HinokiProof, OpeningProfile};
+
+/// A type whose zero is all zero bytes, with no padding.
+///
+/// # Safety
+/// Memory of the type's size that holds only zero bytes must be a value of it.
+#[allow(unsafe_code)]
+pub(in crate::plonk::hinoki) unsafe trait ZeroBytes: Copy {}
+
+// SAFETY: four `u64` limbs, all zero for the field's zero.
+#[allow(unsafe_code)]
+unsafe impl ZeroBytes for pasta_curves::pallas::Base {}
+
+/// `len` zeros, as `vec![zero; len]` gives, from memory the allocator hands out
+/// cleared. A paged device's allocator clears a large block without writing to it,
+/// where writing the zeros would send each page of the table to its host and bring it
+/// back when the table is filled.
+#[allow(unsafe_code)]
+pub(in crate::plonk::hinoki) fn zeros<T: ZeroBytes>(len: usize) -> alloc::vec::Vec<T> {
+    let layout = core::alloc::Layout::array::<T>(len).expect("a table fits in memory");
+    if layout.size() == 0 {
+        return alloc::vec::Vec::new();
+    }
+    // SAFETY: the block is laid out as `len` values of `T`, and zero bytes are a `T`.
+    unsafe {
+        let ptr = alloc::alloc::alloc_zeroed(layout);
+        if ptr.is_null() {
+            alloc::alloc::handle_alloc_error(layout);
+        }
+        alloc::vec::Vec::from_raw_parts(ptr.cast(), len, len)
+    }
+}

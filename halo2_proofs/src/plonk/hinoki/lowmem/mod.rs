@@ -39,6 +39,45 @@ pub struct Device {
     /// without them. The device must authenticate them, as it does the key.
     #[allow(clippy::type_complexity)]
     pub schedule_frame: fn(index: usize, visit: &mut dyn FnMut(&[u8])),
+    /// What a paged device lends as well.
+    #[cfg(hinoki_paged)]
+    pub paged: PagedDevice,
+}
+
+/// What a device lends when a host it does not trust keeps the prover's memory, in
+/// encrypted pages: a build with `--cfg hinoki_paged`.
+///
+/// A read of memory can then cost a round trip, and the host sees which page each one
+/// asks for. So this build takes no table lookup or branch that a secret chooses, and it
+/// asks the device for what would otherwise be a table in paged memory. It also links the
+/// field's products and the generator's powers from the firmware: see `binary_field`.
+#[cfg(hinoki_paged)]
+#[derive(Clone, Copy, Debug)]
+pub struct PagedDevice {
+    /// The length of the key's schedule as the stream of steps that
+    /// `DeviceKey::expand_schedule` writes, which this build reads in place of the
+    /// frames. The device must authenticate the stream, as it does the key.
+    pub steps_len: fn() -> usize,
+    /// Fills `bytes` from the step stream, starting at `offset`.
+    pub read_steps: fn(offset: usize, bytes: &mut [u8]),
+    /// Asks the host to work out the binary projection's weights for `request`, the
+    /// challenges they depend on. The prover checks what it reads back at a point the
+    /// host does not know.
+    pub request_weights: fn(request: &[u8]),
+    /// Fills `bytes` from the weights of the slots, or of the derived wires, starting
+    /// at `offset`.
+    pub read_weights: fn(derived: bool, offset: usize, bytes: &mut [u8]),
+    /// Told the name of each prover stage as it ends, for a progress display.
+    pub stage: fn(name: &str),
+}
+
+#[cfg(all(hinoki_paged, any(feature = "std", not(feature = "device-prover"))))]
+compile_error!("`--cfg hinoki_paged` is for a `device-prover` build without `std`");
+
+/// The paged device the current proof is for.
+#[cfg(hinoki_paged)]
+pub(in crate::plonk::hinoki) fn paged() -> PagedDevice {
+    device().expect("a paged build proves for a device").paged
 }
 
 /// How the current thread proves. Without `std` there is one mode for the
@@ -90,7 +129,9 @@ fn replace_mode(next: Mode) -> Mode {
 
 /// Whether the current thread is proving with a [`DeviceKey`].
 pub(in crate::plonk::hinoki) fn active() -> bool {
-    mode().lowmem
+    // A paged build only ever proves with a `DeviceKey`, and saying so here lets the
+    // compiler drop the full-memory prover, which such a device's flash has no room for.
+    cfg!(hinoki_paged) || mode().lowmem
 }
 
 /// The device the current thread proves for, if any.
@@ -179,6 +220,12 @@ impl LiveMap {
 
     #[inline]
     fn home(&self, key: u32) -> usize {
+        // On a paged device, keys in walk order, not scattered, so neighbouring keys
+        // share a page. The derived wires (top bit set) start half way along.
+        if cfg!(hinoki_paged) {
+            let derived = (key >> 31) as usize * (self.keys.len() / 2);
+            return (key as usize).wrapping_add(derived) & (self.keys.len() - 1);
+        }
         (key.wrapping_mul(0x9E37_79B1) as usize) & (self.keys.len() - 1)
     }
 
@@ -380,11 +427,37 @@ impl DeviceKey {
         inputs: &[bool],
         tape: Vec<Fp>,
     ) -> Result<HinokiProof, String> {
+        let _mode = LowMemory::enter();
+        self.prove_tape(instance, inputs, tape)
+    }
+
+    /// [`DeviceKey::prove_with_tape`] with what `device` lends the prover, for
+    /// a device that is sent its tape rather than synthesizing the circuit.
+    #[cfg(feature = "device-prover")]
+    pub fn prove_tape_with_device(
+        &self,
+        instance: &[&[Fp]],
+        inputs: &[bool],
+        tape: Vec<Fp>,
+        device: Device,
+    ) -> Result<HinokiProof, String> {
+        let _mode = LowMemory::enter_device(device);
+        self.prove_tape(instance, inputs, tape)
+    }
+
+    /// Proves in the current mode with `tape` as the advice, in the order the
+    /// prover reads it.
+    #[cfg(any(feature = "std", feature = "device-prover"))]
+    fn prove_tape(
+        &self,
+        instance: &[&[Fp]],
+        inputs: &[bool],
+        tape: Vec<Fp>,
+    ) -> Result<HinokiProof, String> {
         if tape.len() != self.key.relation.advice_cells().count() {
             return Err("advice tape length differs from the key's advice reads".into());
         }
         let next = core::cell::Cell::new(0);
-        let _mode = LowMemory::enter();
         self.key.prove_with_advice(instance, inputs, move |_| {
             let value = tape[next.get()];
             next.set(next.get() + 1);
@@ -429,6 +502,32 @@ impl DeviceKey {
             .expect("a device key's schedule is compact")
             .take_frames();
         (self.to_bytes(), frames)
+    }
+
+    /// The key with the frames that [`DeviceKey::into_bytes_and_frames`] moved
+    /// out put back, or `None` when they are not laid out as its schedule's.
+    #[cfg(feature = "device-key")]
+    pub fn with_frames(mut self, frames: &[u8]) -> Option<Self> {
+        self.key
+            .relation
+            .binary
+            .compact
+            .as_mut()?
+            .restore_frames(frames)?;
+        Some(self)
+    }
+
+    /// The binary schedule as the stream of steps a paged device's walks read
+    /// in place of the frames: see `PagedDevice`.
+    #[cfg(feature = "device-key")]
+    pub fn expand_schedule(&self) -> Vec<u8> {
+        self.key
+            .relation
+            .binary
+            .compact
+            .as_ref()
+            .expect("a device key's schedule is compact")
+            .expand()
     }
 
     /// The transcript domain the key's proofs bind.

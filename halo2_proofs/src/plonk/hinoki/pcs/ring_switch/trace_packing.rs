@@ -103,11 +103,14 @@ pub(super) fn reduce(
         for (i, &slice) in slices.iter().enumerate() {
             let beta = F::from_bits(1 << i);
             for (&weight, &dual) in claim.lane_weights.iter().zip(&basis.dual) {
+                // Ledger: added to every value under a mask. The weights follow values the
+                // proof announces, so the original's walk over their set bits differed from
+                // proof to proof, which a test for accesses that follow secrets cannot tell
+                // from a leak.
                 let contribution = dual * slice;
-                let mut coordinates = (beta * weight).bits();
-                while coordinates != 0 {
-                    values[coordinates.trailing_zeros() as usize] += contribution;
-                    coordinates &= coordinates - 1;
+                let coordinates = (beta * weight).bits();
+                for (bit, value) in values.iter_mut().enumerate() {
+                    *value += contribution.masked(coordinates >> bit & 1 != 0);
                 }
             }
         }

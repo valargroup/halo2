@@ -2,6 +2,7 @@
 //! indexed by column, fold, then row, from least to most significant.
 
 use crate::multicore::prelude::*;
+use crate::plonk::hinoki::zeros;
 use alloc::{vec, vec::Vec};
 
 use crate::multicore::TheBestReduce;
@@ -38,12 +39,27 @@ impl Images<'_> {
     }
 }
 
+/// Ledger: the row masks are laid out for the passes over the witness rows, which read rows a
+/// power of two apart at each step. The masks of the rows a sixteenth of the table apart sit
+/// side by side, each in as few bytes as its columns need, so a step's masks are on few pages.
+/// In row order, eight bytes a row, a step read up to 64 pages of masks, which is most of a
+/// device's page cache. A sixteenth gave the fewest page requests of the splits tried.
+const MASK_SPLIT: usize = 16;
+
+/// Ledger: a packed layer's rounds are proved from its rows until its table has this many rows.
+const STREAMED_ROWS: usize = 256;
+
 struct Forest<'a> {
     shape: Shape,
     lanes: ActiveLanes,
     images: Images<'a>,
     witness: &'a Packed,
-    columns: Vec<Vec<u64>>,
+    /// The row masks of each group of 64 columns, laid out as [`MASK_SPLIT`] describes.
+    columns: Vec<Vec<u8>>,
+    /// Bytes for each row mask.
+    mask_bytes: usize,
+    /// The log of the stride the masks are laid out by.
+    mask_stride: usize,
     internal: Vec<Vec<F>>,
     eighth_products: Option<Vec<F>>,
 }
@@ -105,14 +121,20 @@ impl ActiveLanes {
 enum PackedLayer {
     QuarterProducts,
     EighthProducts,
+    /// Ledger: the products of sixteen leaves, where [`streams_sixteenths`] says so.
+    SixteenthProducts,
     BoundPairs(F),
-    BoundLeaves { weights: [[F; 4]; 4], groups: usize },
+    BoundLeaves {
+        weights: [[F; 4]; 4],
+        groups: usize,
+    },
 }
 
 impl PackedLayer {
     fn rows(self, shape: Shape) -> usize {
         match self {
             Self::EighthProducts => shape.rows() / 8,
+            Self::SixteenthProducts => shape.rows() / 16,
             Self::BoundLeaves { groups, .. } => shape.rows() / (4 * groups),
             _ => shape.rows() / 4,
         }
@@ -145,6 +167,18 @@ impl PackedLayer {
     }
 }
 
+/// Whether the layer of products of sixteen leaves is proved from the packed rows, as the
+/// layers below it are, and never made as a table: only on a paged device. That table is
+/// the largest the forest kept. Such a device wrote it out when it was built, read it back
+/// to build the layer above, and read it three more times in the layer's rounds.
+///
+/// With every column active, the claim is wrong for a table of fewer than sixteen rows
+/// for each lane (see `joined_products_match_the_dense_terminal_evaluation`, which fails
+/// with this on). The statements a device proves are far larger.
+fn streams_sixteenths(shape: Shape, products: WitnessProducts) -> bool {
+    cfg!(hinoki_paged) && matches!(products, WitnessProducts::Stream) && shape.rows_log >= 6
+}
+
 impl<'a> Forest<'a> {
     fn new(
         shape: Shape,
@@ -159,22 +193,36 @@ impl<'a> Forest<'a> {
         };
         // Transpose groups of 64 columns into row masks. Grids with fewer
         // than eight columns can read the bits directly.
+        let mask_bytes = active_columns.min(64).div_ceil(8);
+        let mask_stride = (shape.rows() / MASK_SPLIT).max(64).ilog2() as usize;
         let columns = if active_columns >= 8 {
             (0..active_columns.div_ceil(64))
                 .into_par_iter()
                 .map(|block| {
-                    let mut rows = vec![0u64; shape.rows()];
+                    let rows = shape.rows();
+                    let stride = 1 << mask_stride;
+                    let mut masks = vec![0u8; rows * mask_bytes];
                     let start = block * 64;
                     let end = (start + 64).min(active_columns);
-                    let words = shape.rows() / 64;
+                    let words = rows / 64;
                     let columns = &witness.words[start * words..end * words];
-                    for (i, chunk) in rows.chunks_exact_mut(64).enumerate() {
-                        for (word, column) in chunk.iter_mut().zip(columns.chunks_exact(words)) {
-                            *word = column[i];
+                    // Tiles of 64 rows, in the order that fills neighbouring masks together.
+                    for first in (0..stride).step_by(64) {
+                        for high in 0..rows / stride {
+                            let mut tile = [0u64; 64];
+                            let i = (high * stride + first) / 64;
+                            for (word, column) in tile.iter_mut().zip(columns.chunks_exact(words)) {
+                                *word = column[i];
+                            }
+                            transpose(&mut tile);
+                            for (k, mask) in tile.iter().enumerate() {
+                                let at = ((first + k) * (rows / stride) + high) * mask_bytes;
+                                masks[at..at + mask_bytes]
+                                    .copy_from_slice(&mask.to_le_bytes()[..mask_bytes]);
+                            }
                         }
-                        transpose(chunk);
                     }
-                    rows
+                    masks
                 })
                 .collect()
         } else {
@@ -187,13 +235,23 @@ impl<'a> Forest<'a> {
             images,
             witness,
             columns,
+            mask_bytes,
+            mask_stride,
             internal: Vec::with_capacity(shape.rows_log - 4),
             eighth_products: None,
         };
         // Reuse the eighth products in the reduction when it also uses a
         // dense layer. The streaming path keeps only the smaller parents.
         let rows = shape.rows() / 16;
-        let parents = if matches!(products, WitnessProducts::Reuse) {
+        let sixteenths = streams_sixteenths(shape, products);
+        let parents = if sixteenths {
+            forest.fold_packed_rows(
+                PackedLayer::SixteenthProducts,
+                rows / 2,
+                |row| [row, row + rows / 2],
+                |a, b| a * b,
+            )
+        } else if matches!(products, WitnessProducts::Reuse) {
             let children = forest.materialize_packed_rows(PackedLayer::EighthProducts);
             let (left, right) = children.split_at(children.len() / 2);
             let parents = left
@@ -212,7 +270,7 @@ impl<'a> Forest<'a> {
             )
         };
         forest.internal.push(parents);
-        for _ in 4..shape.rows_log - 1 {
+        for _ in 4 + usize::from(sixteenths)..shape.rows_log - 1 {
             let children = forest.internal.last().unwrap();
             let (left, right) = children.split_at(children.len() / 2);
             forest.internal.push(
@@ -225,14 +283,19 @@ impl<'a> Forest<'a> {
         forest
     }
 
-    #[inline]
+    #[inline(never)]
     fn mask(&self, row: usize, block: usize) -> u64 {
         if self.columns.is_empty() {
             (0..self.lanes.columns).fold(0, |mask, col| {
                 mask | (u64::from(self.witness.bit(col * self.shape.rows() + row)) << col)
             })
         } else {
-            self.columns[block][row]
+            let stride = self.mask_stride;
+            let low = row & ((1 << stride) - 1);
+            let at = (low * (self.shape.rows() >> stride) + (row >> stride)) * self.mask_bytes;
+            let mut mask = [0u8; 8];
+            mask[..self.mask_bytes].copy_from_slice(&self.columns[block][at..at + self.mask_bytes]);
+            u64::from_le_bytes(mask)
         }
     }
 
@@ -266,7 +329,7 @@ impl<'a> Forest<'a> {
                     let pattern = (patterns & 15) as usize;
                     let start = block * 64 + col;
                     for (fold, table) in cases[..self.images.len()].iter().enumerate() {
-                        output[fold * width + start] = table[pattern];
+                        output[fold * width + start] = select(table, pattern);
                     }
                     patterns >>= 4;
                 }
@@ -294,11 +357,19 @@ impl<'a> Forest<'a> {
     fn packed_row(&self, layer: PackedLayer, row: usize, output: &mut [F], scratch: &mut [F]) {
         let eighth = self.shape.rows() / 8;
         match layer {
-            PackedLayer::EighthProducts => {
+            PackedLayer::EighthProducts | PackedLayer::SixteenthProducts => {
+                let offsets = [eighth, eighth / 2, eighth + eighth / 2];
+                let count = if matches!(layer, PackedLayer::EighthProducts) {
+                    1
+                } else {
+                    3
+                };
                 self.quarter_products(row, output);
-                self.quarter_products(row + eighth, scratch);
-                for (out, &value) in output.iter_mut().zip(scratch.iter()) {
-                    *out *= value;
+                for &offset in &offsets[..count] {
+                    self.quarter_products(row + offset, scratch);
+                    for (out, &value) in output.iter_mut().zip(scratch.iter()) {
+                        *out *= value;
+                    }
                 }
             }
             PackedLayer::QuarterProducts => self.quarter_products(row, output),
@@ -359,6 +430,59 @@ impl<'a> Forest<'a> {
         }
     }
 
+    /// A table of `rows` rows of the active lanes, each filled by `fill`.
+    ///
+    /// Ledger: with `round`, the weights of the first round over the table, the rows are
+    /// filled a block of those weights at a time across the table's four quarters, and the
+    /// round's coefficients are returned with it. They come from each block while its pages
+    /// are in the cache, where [`RoundWeights::evaluate`] over the finished table would read
+    /// every page of it back. With `keep` clear only the coefficients are wanted: every block
+    /// is filled into the same few pages, and no table is returned.
+    #[inline(never)]
+    fn fill_rows(
+        &self,
+        rows: usize,
+        round: Option<&RoundWeights>,
+        keep: bool,
+        fill: &mut dyn FnMut(usize, &mut [F]),
+    ) -> (Vec<F>, Option<[F; 2]>) {
+        let width = self.lanes.count();
+        let Some(weights) = round else {
+            let mut output = zeros(rows * width);
+            for (row, values) in output.chunks_exact_mut(width).enumerate() {
+                fill(row, values);
+            }
+            return (output, None);
+        };
+        let quarter = rows * width / 4;
+        let size = weights.low.len();
+        // Where a block's four parts sit in `output`: a quarter of the table apart, or side
+        // by side in a buffer that holds one block.
+        let stride = if keep { quarter } else { size };
+        let mut output = zeros(4 * stride);
+        let mut coefficients = [F::ZERO; 2];
+        for (block, &high) in weights.high.iter().enumerate() {
+            let start = block * size;
+            let base = if keep { start } else { 0 };
+            for part in 0..4 {
+                let at = part * stride + base;
+                for (i, values) in output[at..at + size].chunks_exact_mut(width).enumerate() {
+                    fill((part * quarter + start) / width + i, values);
+                }
+            }
+            let terms = weights.block(high, |j| {
+                core::array::from_fn(|part| output[part * stride + base + j])
+            });
+            coefficients = add_round(coefficients, terms);
+        }
+        coefficients[0] += weights.constant;
+        if !keep {
+            output = Vec::new();
+        }
+        (output, Some(coefficients))
+    }
+
+    /// The table whose row `row` is `combine` of the layer's two rows at `indices(row)`.
     fn fold_packed_rows(
         &self,
         layer: PackedLayer,
@@ -367,9 +491,8 @@ impl<'a> Forest<'a> {
         combine: impl Fn(F, F) -> F + Sync,
     ) -> Vec<F> {
         let width = self.lanes.count();
-        let mut output = vec![F::ZERO; rows * width];
-        let scratch = || vec![F::ZERO; 2 * width];
-        let fill = |scratch: &mut Vec<F>, (row, values): (usize, &mut [F])| {
+        let mut scratch = vec![F::ZERO; 2 * width];
+        let fill = &mut |row: usize, values: &mut [F]| {
             let (other, tmp) = scratch.split_at_mut(width);
             let [lo, hi] = indices(row);
             self.packed_row(layer, lo, values, tmp);
@@ -378,42 +501,51 @@ impl<'a> Forest<'a> {
                 *a = combine(*a, b);
             }
         };
-        #[cfg(feature = "multicore")]
-        output
-            .par_chunks_exact_mut(width)
-            .enumerate()
-            .for_each_init(scratch, fill);
-        #[cfg(not(feature = "multicore"))]
-        {
-            let mut other = scratch();
-            for row in output.chunks_exact_mut(width).enumerate() {
-                fill(&mut other, row);
-            }
-        }
-        output
+        self.fill_rows(rows, None, true, fill).0
     }
 
+    /// The layer's rows as a table.
     fn materialize_packed_rows(&self, layer: PackedLayer) -> Vec<F> {
+        let mut scratch = vec![F::ZERO; self.lanes.count()];
+        let fill =
+            &mut |row: usize, output: &mut [F]| self.packed_row(layer, row, output, &mut scratch);
+        self.fill_rows(layer.rows(self.shape), None, true, fill).0
+    }
+
+    /// Ledger: the layer's table once the top `at.len()` row coordinates of each of its halves
+    /// are bound to `at`, the highest first, with the coefficients of the round over it. See
+    /// [`Forest::fill_rows`] for `round` and `keep`.
+    fn bound_rows(
+        &self,
+        layer: PackedLayer,
+        at: &[F],
+        round: &RoundWeights,
+        keep: bool,
+    ) -> (Vec<F>, [F; 2]) {
         let width = self.lanes.count();
-        let mut values = vec![F::ZERO; layer.rows(self.shape) * width];
-        #[cfg(feature = "multicore")]
-        let chunks = values.par_chunks_exact_mut(width);
-        #[cfg(not(feature = "multicore"))]
-        let chunks = values.chunks_exact_mut(width);
-        let scratch = || vec![F::ZERO; width];
-        let fill = |scratch: &mut Vec<F>, (row, output): (usize, &mut [F])| {
-            self.packed_row(layer, row, output, scratch);
-        };
-        #[cfg(feature = "multicore")]
-        chunks.enumerate().for_each_init(scratch, fill);
-        #[cfg(not(feature = "multicore"))]
-        {
-            let mut scratch = scratch();
-            for row in chunks.enumerate() {
-                fill(&mut scratch, row);
+        let source = layer.rows(self.shape);
+        let half = source >> (at.len() + 1);
+        let weights = equality_table(at);
+        let mut scratch = vec![F::ZERO; 2 * width];
+        let fill = &mut |row: usize, values: &mut [F]| {
+            let (other, tmp) = scratch.split_at_mut(width);
+            let first = row / half * (source / 2) + row % half;
+            if at.is_empty() {
+                return self.packed_row(layer, first, values, tmp);
             }
-        }
-        values
+            values.fill(F::ZERO);
+            for (bits, &weight) in weights.iter().enumerate() {
+                let offset: usize = (0..at.len())
+                    .map(|i| (bits >> i & 1) * (source >> (i + 2)))
+                    .sum();
+                self.packed_row(layer, first + offset, other, tmp);
+                for (value, &term) in values.iter_mut().zip(other.iter()) {
+                    *value += weight * term;
+                }
+            }
+        };
+        let (rows, round) = self.fill_rows(2 * half, Some(round), keep, fill);
+        (rows, round.unwrap())
     }
 
     fn packed_round(&self, layer: PackedLayer, point: &[F], send_one: bool) -> [F; 2] {
@@ -510,7 +642,8 @@ impl<'a> Forest<'a> {
                         for (table, [endpoint, quadratic]) in
                             cases[..self.images.len()].iter().zip(&mut terms)
                         {
-                            let [a, b, c, d] = core::array::from_fn(|i| table[i][patterns[i]]);
+                            let [a, b, c, d] =
+                                core::array::from_fn(|i| select(&table[i], patterns[i]));
                             let chosen = if end == 0 { a * c } else { b * d };
                             endpoint.add(weight, chosen);
                             quadratic.add(weight, (a + b) * (c + d));
@@ -744,6 +877,19 @@ impl<'a> Forest<'a> {
     }
 }
 
+/// `table[index]`, read without `index` choosing which entry is touched.
+///
+/// Ledger: the index holds witness bits, and a device that pages its memory out shows its host
+/// which pages it reads.
+#[inline]
+fn select<const N: usize>(table: &[F; N], index: usize) -> F {
+    let mut value = 0;
+    for (i, entry) in table.iter().enumerate() {
+        value |= entry.bits() & 0u128.wrapping_sub(u128::from(i == index));
+    }
+    F::from_bits(value)
+}
+
 /// Put the low 16 mask bits into the low bits of consecutive nibbles.
 #[inline]
 fn spread_nibbles(mask: u64) -> u64 {
@@ -878,7 +1024,7 @@ fn reduce_forest(
             let y = point[i];
             let coefficients = coefficients.map(|coefficients| {
                 let correction = auxiliary
-                    .as_ref()
+                    .as_mut()
                     .unwrap()
                     .correction(&point[column_and_fold..i], y == F::ZERO);
                 let weight = F::ONE + branch;
@@ -889,7 +1035,11 @@ fn reduce_forest(
             });
             let at = reduce_round(exchange, masks, &mut claim, y, coefficients)?;
             if let Some(auxiliary) = &mut auxiliary {
-                auxiliary.bind(i - column_and_fold, at);
+                // Ledger: the rounds of a layer go down one coordinate at a time, so the bind
+                // can work out the next round's correction in its pass over the lanes.
+                let next = (i > column_and_fold)
+                    .then(|| (&point[column_and_fold..i - 1], point[i - 1] == F::ZERO));
+                auxiliary.bind(i - column_and_fold, at, next);
             }
             point[i] = at;
             Some(at)
@@ -938,6 +1088,8 @@ fn reduce_forest(
             Some(PackedLayer::QuarterProducts)
         } else if depth + 4 == shape.rows_log {
             Some(PackedLayer::EighthProducts)
+        } else if depth + 5 == shape.rows_log && streams_sixteenths(shape, extra.witness_products) {
+            Some(PackedLayer::SixteenthProducts)
         } else {
             None
         };
@@ -948,6 +1100,8 @@ fn reduce_forest(
                     PackedLayer::QuarterProducts | PackedLayer::EighthProducts
                 )
         });
+        // Ledger: the first round over a table filled here, from `Forest::fill_rows`.
+        let mut first_round = None;
         let mut children = if let Some(layer) = cached_products {
             forest.as_mut().map(|forest| match layer {
                 PackedLayer::EighthProducts => forest
@@ -957,6 +1111,9 @@ fn reduce_forest(
                 _ => forest.materialize_packed_rows(layer),
             })
         } else if let Some(mut packed) = packed {
+            // Ledger: the challenges of rounds proved from the packed rows that `packed` does
+            // not hold itself.
+            let mut bound = Vec::new();
             if let PackedLayer::BoundLeaves { .. } = packed {
                 // Stream the remaining packed leaf rounds before allocating
                 // the reduced table. The lookup can hold four groups.
@@ -968,29 +1125,39 @@ fn reduce_forest(
                     let at = row_round(&mut point, rounds, coefficients)?;
                     packed = packed.bind_leaves(at);
                 }
-                forest
-                    .as_ref()
-                    .map(|forest| forest.materialize_packed_rows(packed))
             } else {
-                // Stream the first round over the source rows. Only materialize
-                // the half-sized layer once the challenge is known.
+                // Stream the first round over the source rows.
                 rounds -= 1;
                 let coefficients = forest.as_ref().map(|forest| {
                     forest.packed_round(packed, &point[..rounds], point[rounds] == F::ZERO)
                 });
-                let at = row_round(&mut point, rounds, coefficients)?;
-                forest.as_ref().map(|forest| {
-                    let stride = packed.rows(shape) / 4;
-                    forest.fold_packed_rows(
-                        packed,
-                        2 * stride,
-                        |row| {
-                            let lo = row + (row & stride);
-                            [lo, lo + stride]
-                        },
-                        |lo, hi| interpolate(lo, hi, at),
-                    )
-                })
+                bound.push(row_round(&mut point, rounds, coefficients)?);
+            }
+            // Ledger: more rounds from the packed rows, each a pass that reads only the row
+            // masks, until the table left to make is small. A table is written out as it is
+            // made, and the rounds that fold it read it back twice and write it once more.
+            loop {
+                let keep = packed.rows(shape) >> bound.len() <= STREAMED_ROWS;
+                let round = forest.as_ref().map(|forest| {
+                    let weights = RoundWeights::new(
+                        &point[..rounds - 1],
+                        point[rounds - 1] == F::ZERO,
+                        packed_lanes,
+                    );
+                    forest.bound_rows(packed, &bound, &weights, keep)
+                });
+                if keep {
+                    break round.map(|(rows, round)| {
+                        first_round = Some(round);
+                        rows
+                    });
+                }
+                rounds -= 1;
+                bound.push(row_round(
+                    &mut point,
+                    rounds,
+                    round.map(|(_, round)| round),
+                )?);
             }
         } else {
             forest
@@ -998,6 +1165,7 @@ fn reduce_forest(
                 .map(|forest| forest.internal.pop().expect("retained product layer"))
         };
         let mut layer = FoldedLayer::new(children.as_deref_mut());
+        layer.ready = first_round;
         for i in (column_and_fold..rounds).rev() {
             let coefficients = layer.coefficients(&point[..i], point[i] == F::ZERO, packed_lanes);
             layer.pending = Some(row_round(&mut point, i, coefficients)?);
@@ -1045,6 +1213,8 @@ fn finish_layer(
 struct FoldedLayer<'a> {
     children: Option<(&'a mut [F], &'a mut [F])>,
     pending: Option<F>,
+    /// Ledger: the coefficients of the first round, when filling the table worked them out.
+    ready: Option<[F; 2]>,
 }
 
 impl<'a> FoldedLayer<'a> {
@@ -1052,6 +1222,7 @@ impl<'a> FoldedLayer<'a> {
         Self {
             children: children.map(|values| values.split_at_mut(values.len() / 2)),
             pending: None,
+            ready: None,
         }
     }
 
@@ -1079,6 +1250,9 @@ impl<'a> FoldedLayer<'a> {
         send_one: bool,
         packed_lanes: Option<ActiveLanes>,
     ) -> Option<[F; 2]> {
+        if let Some(round) = self.ready.take() {
+            return Some(round);
+        }
         let (left, right) = self.children.take()?;
         let weights = RoundWeights::new(tail, send_one, packed_lanes);
         let (round, left, right) = if let Some(at) = self.pending {
@@ -1318,7 +1492,7 @@ mod tests {
             }
         }
         let trees =
-            positions.map(|(lane, len)| AuxiliaryTree::new(lane, dense[lane][..len].to_vec()));
+            positions.map(|(lane, len)| AuxiliaryTree::new(lane, len, |i| dense[lane][i] + F::ONE));
         let mut exchange = Exchange {
             transcript: super::super::Blake3Transcript::with_domain("combined GKR test"),
             wire: super::super::Wire::new(),

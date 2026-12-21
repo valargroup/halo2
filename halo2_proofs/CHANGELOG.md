@@ -23,6 +23,13 @@ and this project adheres to Rust's notion of
   `std` a device proof's only randomness is `Device::fill_random`, and a
   32-bit Arm build links its field products, `halo2_hinoki_clmul64` and
   `halo2_hinoki_f128_mul`, from the firmware.
+- `DeviceKey::prove_tape_with_device` proves from a witness tape with what a
+  `Device` lends, for a device that is sent its tape. `--cfg hinoki_paged`
+  builds the device prover for a device whose memory a host keeps in encrypted
+  pages: it reads the schedule and the binary projection's weights through the
+  new `PagedDevice`, and links the field's products and the generator's powers
+  from the firmware as `halo2_hinoki_paged_*`. `DeviceKey::with_frames` and
+  `DeviceKey::expand_schedule` write the schedule as such a device reads it.
 
 ### Changed
 - Dependents that disable default features must enable `std` to keep the
