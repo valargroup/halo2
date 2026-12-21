@@ -602,3 +602,58 @@ fn verifier_only_key_preserves_aligned_proofs_and_fallbacks() {
             .is_some_and(|p| verifier.verify(&[&public], &p)));
     }
 }
+
+#[test]
+fn layered_products_round_trip_with_dense_and_grouped_verifiers() {
+    for aligned in [false, true] {
+        let mut builder = BinaryCircuitBuilder::new();
+        if aligned {
+            builder = builder.require_aligned_projection();
+        }
+        let x = builder.input().unwrap();
+        let y = builder.input().unwrap();
+        let mut output = x.clone();
+        // Eight equal blocks form a group. Two more exercise scalar propagation.
+        for _ in 0..10 {
+            builder.projection_boundary();
+            for _ in 0..65 {
+                let carry = builder
+                    .transient(BinaryWire::constant(false), [output, y.clone()])
+                    .unwrap();
+                output = builder.and(&carry, &y).unwrap();
+            }
+        }
+        for (row, bit) in [x, y, output].into_iter().enumerate() {
+            builder.bind((0, row), &[bit]).unwrap();
+        }
+        let circuit = builder.build();
+        assert_eq!(circuit.levels.len(), 2);
+        assert_eq!(circuit.hidden.len(), 650);
+        assert_eq!(
+            circuit.projection.as_ref().is_some_and(|p| p.is_aligned()),
+            aligned
+        );
+        let key = HinokiKey::from_circuit_with_separated_binary(
+            4,
+            &Cells::default(),
+            b"layered products",
+            None,
+            circuit,
+            word_profile("beep-mask-pallas-compact:6-8", Some(16)),
+        )
+        .unwrap();
+        let public = [Fp::ONE];
+        let proof = key
+            .prove_circuit_with_binary(&Cells([true; 3]), &[&public], &[true; 2])
+            .unwrap();
+        assert!(key.verify(&[&public], &proof));
+        let bytes = proof.to_bytes();
+        let digest = key.key_digest();
+        let verifier = key.into_verifier();
+        assert_eq!(verifier.key_digest(), digest);
+        let decoded = verifier.decode_proof(&bytes).unwrap();
+        assert!(verifier.verify(&[&public], &decoded));
+        assert!(!verifier.verify(&[&[Fp::ZERO]], &decoded));
+        assert!(verifier.decode_proof(&bytes[..bytes.len() - 1]).is_none());
+    }
+}
