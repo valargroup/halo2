@@ -244,28 +244,46 @@ impl Plan {
             .collect();
 
         let prefix = order.map_or(0, |o| o.prefix);
-        let mut buffer = vec![F::ZERO; self.blocks.last()?.slots.end - prefix];
-        let mut end = buffer.len();
+        let bits = self.blocks.last()?.slots.end - prefix;
+        // Finalized slots grow from the front. The tail holds the current
+        // block's temporary registers and can be reused by the next block.
+        let mut retained = 0;
+        let mut capacity = bits;
+        for (b, p) in self.blocks.iter().zip(&layout.positions).rev() {
+            if p.width == 1 {
+                capacity = capacity.max(retained + b.work_len());
+            }
+            if p.width == 1 || order.is_none() {
+                retained += b.slots.len();
+            }
+        }
+        let mut buffer = Vec::with_capacity(capacity);
         let mut offsets = vec![0; self.blocks.len()];
         let mut updates = Vec::new();
         let mut pending = vec![vec![]; self.blocks.len()];
         let mut constant = F::ZERO;
-        let mut scratch = vec![];
         for (i, b) in self.blocks.iter().enumerate().rev() {
             let p = layout.positions[i];
             let n = b.slots.len();
-            if p.width == 1 || order.is_none() {
-                end -= n;
-            }
-            offsets[i] = end;
+            let start = buffer.len();
+            offsets[i] = start;
             if p.width == 1 {
-                scratch.clear();
-                scratch.resize(b.work_len(), F::ZERO);
-                b.evaluate(&mut scratch, &|j| gates.at(p.gate + (j - b.gate)), &|j| {
+                // Register zero holds the constant. Borrow the last finished
+                // slot for it, or shift just the initial block into place.
+                let base = start.saturating_sub(1);
+                buffer.resize(base + b.work_len(), F::ZERO);
+                let work = &mut buffer[base..];
+                let saved = std::mem::replace(&mut work[0], F::ZERO);
+                b.evaluate(work, &|j| gates.at(p.gate + (j - b.gate)), &|j| {
                     products.at(p.product + (j - b.product))
                 });
-                constant += b.finish(i, &mut scratch, &mut pending);
-                buffer[end..end + n].copy_from_slice(&scratch[1..1 + n]);
+                constant += b.finish(i, work, &mut pending);
+                if start == 0 {
+                    work.copy_within(1..1 + n, 0);
+                } else {
+                    work[0] = saved;
+                }
+                buffer.truncate(start + n);
                 continue;
             }
             let t = &templates[p.group];
@@ -284,7 +302,8 @@ impl Plan {
                     updates.push((i, std::mem::take(&mut pending[i])));
                 }
             } else {
-                let output = &mut buffer[end..end + n];
+                buffer.resize(start + n, F::ZERO);
+                let output = &mut buffer[start..];
                 for (j, w) in output.iter_mut().enumerate() {
                     *w = combine(j + 1)
                 }
@@ -296,7 +315,7 @@ impl Plan {
                 pending[owner].push((r, combine(1 + n + j)));
             }
         }
-        assert_eq!(end, 0);
+        assert_eq!(buffer.len(), bits);
         Some((
             ProjectedSlots {
                 plan: self,
