@@ -20,9 +20,9 @@ and this project adheres to Rust's notion of
   feature Hinoki's low-memory prover: `DeviceKey::synthesize` keeps the advice
   the prover reads, and `DeviceKey::prove_with_device` proves from it with the
   randomness, row-image buffers and schedule frames a `Device` lends. Without
-  `std` a device proof's only randomness is `Device::fill_random`, and a core
-  without carry-less multiply instructions links `halo2_hinoki_clmul64` and
-  `halo2_hinoki_f128_mul`.
+  `std` a device proof's only randomness is `Device::fill_random`, and a
+  32-bit Arm build links its field products, `halo2_hinoki_clmul64` and
+  `halo2_hinoki_f128_mul`, from the firmware.
 
 ### Changed
 - Dependents that disable default features must enable `std` to keep the
