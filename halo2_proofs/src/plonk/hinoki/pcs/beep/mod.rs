@@ -236,11 +236,14 @@ impl Policy {
         challenger.absorb_slice(seed);
     }
 
-    fn binding_weights(&self, root: Hash, basis: &NovelBasis, seed: &Hash) -> Vec<Vec<F>> {
+    fn binding_points(&self, root: Hash, seed: &Hash) -> Vec<F> {
         let mut challenger = Blake3Transcript::with_domain("Halo2 BEEP witness binding v1");
         self.bind_policy(&mut challenger, root, seed);
-        challenger
-            .fields(BINDING_SAMPLES)
+        challenger.fields(BINDING_SAMPLES)
+    }
+
+    fn binding_weights(&self, root: Hash, basis: &NovelBasis, seed: &Hash) -> Vec<Vec<F>> {
+        self.binding_points(root, seed)
             .into_iter()
             .map(|z| {
                 interleaved_evaluation_weights(basis, self.packed_log, self.levels[0].lanes_log, z)
@@ -425,26 +428,65 @@ pub(super) fn random_fields(count: usize) -> Option<Vec<F>> {
 /// Evaluate sum_l z^l P_l(z^lanes), where P_l is the code's lane polynomial.
 /// The terms from distinct lanes have distinct degrees modulo the lane count,
 /// so a nonzero message gives a nonzero polynomial of degree below 2^log.
-/// Each evaluation reads one point per lane polynomial.
+// Each interleaved row is the outer product of a basis vector and
+// consecutive powers of its evaluation point. Put the batching scalar
+// in the short powers vector before expanding any lanes.
+fn interleaved_factors(
+    basis: &NovelBasis,
+    log: usize,
+    lanes_log: usize,
+    z: F,
+    scale: F,
+) -> (Vec<F>, Vec<F>) {
+    let lanes = 1 << lanes_log;
+    let lane_point = (0..lanes_log).fold(z, |value, _| value * value);
+    let mut powers = Vec::with_capacity(lanes);
+    let mut power = scale;
+    for _ in 0..lanes {
+        powers.push(power);
+        power *= z;
+    }
+    (basis.at(log - lanes_log, lane_point), powers)
+}
+
 fn interleaved_evaluation_weights(
     basis: &NovelBasis,
     log: usize,
     lanes_log: usize,
     z: F,
 ) -> Vec<F> {
-    let lanes = 1 << lanes_log;
-    let lane_point = (0..lanes_log).fold(z, |value, _| value * value);
-    let mut powers = Vec::with_capacity(lanes);
-    let mut power = F::ONE;
-    for _ in 0..lanes {
-        powers.push(power);
-        power *= z;
-    }
-    basis
-        .at(log - lanes_log, lane_point)
+    let (outer, powers) = interleaved_factors(basis, log, lanes_log, z, F::ONE);
+    outer
         .into_iter()
         .flat_map(|weight| powers.iter().map(move |&power| weight * power))
         .collect()
+}
+
+fn batch_interleaved(
+    weights: &mut [F],
+    gamma: &[F],
+    points: &[F],
+    basis: &NovelBasis,
+    log: usize,
+    lanes_log: usize,
+) {
+    assert_eq!(weights.len(), 1 << log);
+    assert_eq!(gamma.len(), points.len() + 1);
+    let factors: Vec<_> = points
+        .iter()
+        .zip(&gamma[1..])
+        .map(|(&z, &scale)| interleaved_factors(basis, log, lanes_log, z, scale))
+        .collect();
+    for (i, chunk) in weights.chunks_exact_mut(1 << lanes_log).enumerate() {
+        for (j, w) in chunk.iter_mut().enumerate() {
+            let mut sum = ProductSum::default();
+            sum.add(gamma[0], *w);
+            for (outer, powers) in &factors {
+                sum.add(outer[i], powers[j]);
+            }
+            *w = sum.sum();
+        }
+    }
 }
 
 impl Security {
@@ -680,7 +722,7 @@ fn prove_or_verify(
     transcript.challenger.absorb_slice(&context);
     transcript.challenger.absorb_fields(&weights);
     transcript.challenger.absorb_slice(&target.to_bytes());
-    let pins = policy.binding_weights(root, &basis, &binding.mixer_seed);
+    let pins = policy.binding_points(root, &binding.mixer_seed);
     let pin_claims: Vec<_> = binding
         .values
         .chunks_exact(16)
@@ -689,7 +731,14 @@ fn prove_or_verify(
     transcript.work(initial.batch_work, Work::Batch)?;
     let gamma = transcript.points(pins.len() + 1);
     let mut claim = gamma[0] * target + dot(&gamma[1..], &pin_claims);
-    batch_weights(&mut weights, &gamma, &pins);
+    batch_interleaved(
+        &mut weights,
+        &gamma,
+        &pins,
+        &basis,
+        log,
+        policy.levels[0].lanes_log,
+    );
 
     for (level, geometry) in policy.levels.iter().enumerate() {
         let security = policy.security(&params, level);
@@ -697,18 +746,26 @@ fn prove_or_verify(
         for fold in 0..geometry.lanes_log {
             log -= 1;
             let initial_fold = level == 0 && fold == 0;
-            let deep_weights: Vec<_> = transcript
-                .points(security.fold_samples(log))
-                .into_iter()
-                .map(|z| {
-                    if initial_fold {
-                        interleaved_evaluation_weights(&basis, log, geometry.lanes_log - 1, z)
-                    } else {
-                        basis.at(log, z)
-                    }
-                })
-                .collect();
-            let deep_evaluations = transcript.fields(2 * deep_weights.len(), || {
+            let points = transcript.points(security.fold_samples(log));
+            // Only the prover needs dense rows to produce the first
+            // evaluations. The verifier reads the same number of fields.
+            let factored = initial_fold && witness.is_none();
+            let deep_weights: Vec<_> = if factored {
+                Vec::new()
+            } else {
+                points
+                    .iter()
+                    .copied()
+                    .map(|z| {
+                        if initial_fold {
+                            interleaved_evaluation_weights(&basis, log, geometry.lanes_log - 1, z)
+                        } else {
+                            basis.at(log, z)
+                        }
+                    })
+                    .collect()
+            };
+            let deep_evaluations = transcript.fields(2 * points.len(), || {
                 let message = &witness.as_ref().unwrap().message;
                 deep_weights
                     .iter()
@@ -746,12 +803,23 @@ fn prove_or_verify(
             }
 
             transcript.work(security.batch_work, Work::Batch)?;
-            let gamma = transcript.points(deep_weights.len() + 1);
+            let gamma = transcript.points(points.len() + 1);
             claim *= gamma[0];
             for (pair, &coeff) in deep_evaluations.chunks_exact(2).zip(&gamma[1..]) {
                 claim += coeff * interpolate(pair[0], pair[1], x);
             }
-            batch_weights(&mut weights, &gamma, &deep_weights);
+            if factored {
+                batch_interleaved(
+                    &mut weights,
+                    &gamma,
+                    &points,
+                    &basis,
+                    log,
+                    geometry.lanes_log - 1,
+                );
+            } else {
+                batch_weights(&mut weights, &gamma, &deep_weights);
+            }
         }
 
         let (next, final_message) = if level + 1 == policy.levels.len() {
@@ -902,6 +970,56 @@ pub(super) fn verify(policy: &Policy, claim: PackedClaim<'_>, proof: &[u8]) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn factored_batch_matches_full_interleaved_rows() {
+        let log = 9;
+        let basis = NovelBasis::new(log);
+        let points = [
+            F::ZERO,
+            F::ONE,
+            F::from_bits(0xbeef),
+            F::from_bits(u128::MAX),
+        ];
+        let gamma = [
+            F::from_bits(77),
+            F::ONE,
+            F::ZERO,
+            F::from_bits(404),
+            F::from_bits(999),
+        ];
+        for lanes_log in [0, 3, 4] {
+            for n in 1..=points.len() {
+                let mut expected: Vec<_> = (0..1 << log).map(|i| F::from_bits(i as u128)).collect();
+                let mut actual = expected.clone();
+                let rows: Vec<_> = points[..n]
+                    .iter()
+                    .map(|&z| {
+                        let base = (0..lanes_log).fold(z, |x, _| x * x);
+                        let mut powers = vec![F::ONE];
+                        for i in 1..1 << lanes_log {
+                            powers.push(powers[i - 1] * z);
+                        }
+                        basis
+                            .at(log - lanes_log, base)
+                            .into_iter()
+                            .flat_map(|x| powers.iter().map(move |&y| x * y))
+                            .collect()
+                    })
+                    .collect();
+                batch_weights(&mut expected, &gamma[..=n], &rows);
+                batch_interleaved(
+                    &mut actual,
+                    &gamma[..=n],
+                    &points[..n],
+                    &basis,
+                    log,
+                    lanes_log,
+                );
+                assert_eq!(actual, expected);
+            }
+        }
+    }
 
     #[test]
     fn compact_recovery_geometry_matches_the_size_model() {
