@@ -12,7 +12,9 @@ mod pcs;
 mod proof;
 mod transcript;
 
-pub use circuit::binary_circuit::{BinaryCircuit, BinaryCircuitBuilder, BinaryWire};
+pub use circuit::binary_circuit::{
+    AlignedProjection, BinaryCircuit, BinaryCircuitBuilder, BinaryWire,
+};
 pub use circuit::layout::CellAddress;
 pub use circuit::synthesis::{advice_column_index, CircuitLayout};
 pub use instance::{InstanceShape, InstanceValue};
