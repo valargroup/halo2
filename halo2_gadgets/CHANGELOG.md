@@ -41,6 +41,9 @@ and this project adheres to Rust's notion of
   `blake3`.
 - A default `std` feature. Without it the crate builds on `core` and `alloc`,
   without the `unstable-hinoki` binary circuits, which key generation builds.
+- `blake2b::message_bits`, behind `unstable-hinoki` without `std`, so a device
+  prover can order its BLAKE2b input bits as the binary circuits do.
+  `blake2b::binary` re-exports it.
 
 ## [0.6.0] - 2026-09-29
 ### Changed

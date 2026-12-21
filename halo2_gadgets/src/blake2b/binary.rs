@@ -12,6 +12,7 @@ use pasta_curves::pallas;
 
 use crate::utilities::binary_arx::{commit_word, constant_word, mix, try_word, Word};
 
+pub use super::message_bits;
 use super::{
     compression_iv, initial_state, BinaryCapture, BLAKE2B_ROTATIONS, BLOCK_BYTES, BLOCK_WORDS,
     DIGEST_WORDS, MIX_COLUMNS, NIBBLES_PER_BYTE, NIBBLE_BITS, PERSONALIZATION_BYTES, ROUNDS, SIGMA,
@@ -92,14 +93,6 @@ pub fn hash(
         *output = commit_word(circuit, word)?;
     }
     Ok(digest)
-}
-
-/// The bits of a message, least significant first within each byte. This is the
-/// order of the inputs that [`CapturedHash::bind`] allocates.
-pub fn message_bits(message: &[u8]) -> impl Iterator<Item = bool> + '_ {
-    message
-        .iter()
-        .flat_map(|byte| (0..u8::BITS).map(move |bit| byte >> bit & 1 != 0))
 }
 
 /// A hash that a lane in capture mode delegated: the cells that hold the nibbles of
