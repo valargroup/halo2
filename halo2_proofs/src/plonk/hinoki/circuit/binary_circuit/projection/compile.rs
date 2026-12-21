@@ -21,6 +21,18 @@ impl Boundary {
 // A change to one gate need not duplicate the whole program.
 const PAGE: usize = 64;
 
+// All pages are already interned by value. The pool owns every page until
+// compilation ends, so a sequence of page addresses identifies one program.
+#[derive(Default)]
+struct Programs(HashMap<Vec<*const u32>, super::Program>);
+
+impl Programs {
+    fn intern(&mut self, pages: Vec<Arc<[u32]>>) -> super::Program {
+        let key = pages.iter().map(|page| page.as_ptr()).collect();
+        self.0.entry(key).or_insert_with(|| pages.into()).clone()
+    }
+}
+
 fn intern(pool: &mut HashSet<Arc<[u32]>>, code: &mut Vec<u32>) -> Arc<[u32]> {
     let page = pool.get(code.as_slice()).cloned().unwrap_or_else(|| {
         let page: Arc<[u32]> = code.as_slice().into();
@@ -257,6 +269,7 @@ impl Plan {
         cuts: Vec<Boundary>,
     ) -> Option<Self> {
         let mut pool = HashSet::new();
+        let mut programs = Programs::default();
         let mut blocks: Vec<Block> = Vec::new();
         let mut from = Boundary::default();
         for to in cuts.into_iter().chain([Boundary::at(c)]) {
@@ -381,8 +394,8 @@ impl Plan {
                 gate: from.gates,
                 product: from.products,
                 imports,
-                gates,
-                definitions,
+                gates: programs.intern(gates),
+                definitions: programs.intern(definitions),
             });
             from = to;
         }
