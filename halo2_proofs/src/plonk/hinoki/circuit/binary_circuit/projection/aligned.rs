@@ -37,6 +37,21 @@ impl Plan {
         self.alignment.is_some()
     }
 
+    /// Groups formed, blocks in them, and the witness slots of those blocks.
+    pub(in crate::plonk::hinoki::circuit::binary_circuit) fn alignment_counts(&self) -> [usize; 3] {
+        let Some(layout) = &self.alignment else {
+            return [0; 3];
+        };
+        let (mut blocks, mut slots) = (0, 0);
+        for (b, p) in self.blocks.iter().zip(&layout.positions) {
+            if p.width > 1 {
+                blocks += 1;
+                slots += b.slots.len();
+            }
+        }
+        [layout.groups.len(), blocks, slots]
+    }
+
     pub(in crate::plonk::hinoki::circuit::binary_circuit) fn align(
         &mut self,
         gates: usize,

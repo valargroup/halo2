@@ -306,11 +306,20 @@ impl Compiler {
         // The bound cells were allocated in the original Pallas prefix. The
         // remaining slots have only the two binary placement classes.
         let classes = &region[offset..];
-        let order = self.relation.binary.projection.as_ref().and_then(|plan| {
-            plan.slot_order(rows, |range| {
+        // Binary-only slots are addressed from `arithmetic_bits`, and the
+        // grouped slots come first among them.
+        let order = match self.relation.binary.projection.as_deref() {
+            Some(plan) => plan.slot_order(rows, arithmetic_bits, |range| {
                 classes[range].iter().all(|&c| c == BINARY_ONLY as u8)
-            })
-        });
+            }),
+            None => Err("aligned projection formed no group of repeated blocks"),
+        };
+        let order = match order {
+            Ok(order) => Some(order),
+            Err(reason) if self.relation.binary.requires_alignment() => return Err(reason),
+            // Ordinary packing keeps every slot in construction order.
+            Err(_) => None,
+        };
         let reordered = order.as_ref().map(|o| o.reorder(classes));
         let binary_addresses = BinaryAddresses::from_regions(
             reordered.as_deref().unwrap_or(classes),

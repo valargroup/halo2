@@ -832,7 +832,7 @@ fn project<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plonk::hinoki::BinaryCircuitBuilder;
+    use crate::plonk::hinoki::{AlignedProjection, BinaryCircuitBuilder};
 
     // Traverse the original circuit directly, independent of the compiled
     // plan's instruction encoding, rescaling and block layout.
@@ -1011,29 +1011,66 @@ mod tests {
         assert_eq!(evaluation.evaluate(&point), dot(&slots, &point));
     }
 
+    /// A chain of `blocks` identical blocks of 65 products each, optionally
+    /// ending each block with a word addition over its own outputs.
+    fn repeated_blocks(
+        configure: impl FnOnce(BinaryCircuitBuilder) -> BinaryCircuitBuilder,
+        blocks: usize,
+        words: bool,
+    ) -> BinaryCircuit {
+        use crate::plonk::hinoki::BinaryWire;
+        let mut b = configure(BinaryCircuitBuilder::new());
+        let mut x = b.input().unwrap();
+        let y = b.input().unwrap();
+        b.projection_boundary();
+        for _ in 0..blocks {
+            let mut outputs = Vec::new();
+            for _ in 0..65 {
+                let left = b
+                    .derive(x.clone().xor(&BinaryWire::constant(true)).unwrap())
+                    .unwrap();
+                x = b.assign(x, Some([left, y.clone()])).unwrap();
+                outputs.push(x.clone());
+            }
+            if words {
+                let word = |at: usize| std::array::from_fn::<_, 32, _>(|i| outputs[at + i].clone());
+                b.add_words(&[&word(0), &word(32)]).unwrap();
+            }
+            b.projection_boundary();
+        }
+        b.assign(x, None).unwrap();
+        b.build()
+    }
+
+    /// Compile with a separated binary witness of `rows` packed rows, and
+    /// say whether the grouped slots were packed with shared coordinates.
+    fn packs_grouped_slots(binary: BinaryCircuit, rows: usize) -> Result<bool, String> {
+        use crate::plonk::{
+            hinoki::circuit::relation::Relation, keygen::assembly::Assembly, ConstraintSystem,
+        };
+        let mut cs = ConstraintSystem::<pasta_curves::pallas::Base>::default();
+        cs.advice_column();
+        let data = Assembly::new(4, &cs).unwrap().finish(cs);
+        let relation = Relation::compile_binary(&data, None, binary, false, Some(rows))
+            .map_err(|e| e.to_string())?;
+        Ok(relation.separated_binary.unwrap().order.is_some())
+    }
+
     #[test]
     fn interleaved_projection_matches_individually_weighted_blocks() {
-        use crate::plonk::hinoki::BinaryWire;
+        // Two group widths, a singleton tail, and imports between blocks.
         let build = |align| {
-            let mut b = BinaryCircuitBuilder::new();
-            if align {
-                b = b.with_aligned_projection();
-            }
-            let mut x = b.input().unwrap();
-            let y = b.input().unwrap();
-            b.projection_boundary();
-            // Two group widths, a singleton tail, and imports between blocks.
-            for _ in 0..25 {
-                for _ in 0..65 {
-                    let left = b
-                        .derive(x.clone().xor(&BinaryWire::constant(true)).unwrap())
-                        .unwrap();
-                    x = b.assign(x, Some([left, y.clone()])).unwrap();
-                }
-                b.projection_boundary();
-            }
-            b.assign(x, None).unwrap();
-            b.build()
+            repeated_blocks(
+                |b| {
+                    if align {
+                        b.with_aligned_projection()
+                    } else {
+                        b
+                    }
+                },
+                25,
+                false,
+            )
         };
         let digest = |c: &BinaryCircuit| {
             let mut h = blake3::Hasher::new();
@@ -1079,9 +1116,10 @@ mod tests {
                 // and groups crossing many packed column boundaries.
                 let rows = eq_table(&[Gf::from_bits(17); 6]);
                 let cols = eq_table(&[Gf::from_bits(11); 5]);
-                assert!(plan.slot_order(8, |_| true).is_none());
-                assert!(plan.slot_order(rows.len(), |_| false).is_none());
-                let order = plan.slot_order(rows.len(), |_| true).unwrap();
+                let base = rows.len();
+                assert!(plan.slot_order(8, base, |_| true).is_err());
+                assert!(plan.slot_order(rows.len(), base, |_| false).is_err());
+                let order = plan.slot_order(rows.len(), base, |_| true).unwrap();
                 let (compact, offset) = plan
                     .aligned_project(
                         (&gates.lo, &gates.hi),
@@ -1107,6 +1145,72 @@ mod tests {
                 assert_eq!(compact.shared_value(&rows, &cols, address), total);
             }
         }
+    }
+
+    #[test]
+    fn slot_order_refuses_a_group_at_a_misaligned_address() {
+        let circuit = repeated_blocks(BinaryCircuitBuilder::with_aligned_projection, 25, false);
+        let plan = circuit.projection.as_ref().unwrap();
+        // Groups of 16 and 8 blocks: each must start at a multiple of its width.
+        for base in [128, 144, 256] {
+            assert!(plan.slot_order(128, base, |_| true).is_ok(), "base {base}");
+        }
+        for base in [129, 136, 120] {
+            assert_eq!(
+                plan.slot_order(128, base, |_| true).err(),
+                Some("aligned projection group starts at a misaligned packed address"),
+                "base {base}",
+            );
+        }
+    }
+
+    #[test]
+    fn aligned_projection_reports_when_no_group_forms() {
+        let plain = repeated_blocks(|b| b, 25, false);
+        assert_eq!(plain.aligned_projection(), None);
+        assert_eq!(packs_grouped_slots(plain, 128), Ok(false));
+
+        // Two blocks are too few to group.
+        let few = repeated_blocks(BinaryCircuitBuilder::with_aligned_projection, 2, false);
+        assert_eq!(few.aligned_projection(), Some(AlignedProjection::default()));
+        assert_eq!(packs_grouped_slots(few, 128), Ok(false));
+        let few = repeated_blocks(BinaryCircuitBuilder::require_aligned_projection, 2, false);
+        assert_eq!(few.aligned_projection(), Some(AlignedProjection::default()));
+        assert_eq!(
+            packs_grouped_slots(few, 128),
+            Err("aligned projection formed no group of repeated blocks".into())
+        );
+    }
+
+    #[test]
+    fn required_alignment_refuses_each_slot_packing_fallback() {
+        let preferred = BinaryCircuitBuilder::with_aligned_projection;
+        let required = BinaryCircuitBuilder::require_aligned_projection;
+        let grouped = |words| AlignedProjection {
+            groups: 2,
+            grouped_blocks: 24,
+            grouped_slots: 24 * (65 + if words { 33 } else { 0 }),
+        };
+        for configure in [preferred, required] {
+            let circuit = repeated_blocks(configure, 25, false);
+            assert_eq!(circuit.aligned_projection(), Some(grouped(false)));
+            assert_eq!(packs_grouped_slots(circuit, 128), Ok(true));
+        }
+        // A group of 16 blocks needs at least 16 packed rows.
+        let narrow = repeated_blocks(preferred, 25, false);
+        assert_eq!(packs_grouped_slots(narrow, 8), Ok(false));
+        assert_eq!(
+            packs_grouped_slots(repeated_blocks(required, 25, false), 8),
+            Err("aligned projection group is wider than the packed rows".into())
+        );
+        // Word-addition slots stay in the arithmetic region.
+        let words = repeated_blocks(preferred, 25, true);
+        assert_eq!(words.aligned_projection(), Some(grouped(true)));
+        assert_eq!(packs_grouped_slots(words, 128), Ok(false));
+        assert_eq!(
+            packs_grouped_slots(repeated_blocks(required, 25, true), 128),
+            Err("aligned projection group contains a word-addition slot".into())
+        );
     }
 
     #[test]

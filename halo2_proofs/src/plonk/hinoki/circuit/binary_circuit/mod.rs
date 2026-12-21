@@ -197,6 +197,31 @@ pub struct BinaryCircuit {
     // left-factor and right-factor order. Derived from the hashed circuit.
     projected_constants: [Vec<u64>; 3],
     pub(in crate::plonk::hinoki) projection: Option<Arc<projection::Plan>>,
+    // Not part of the digest: it decides only whether a fallback is an error.
+    alignment: Alignment,
+}
+
+/// Whether, and how strictly, the builder asked for aligned projection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Alignment {
+    #[default]
+    Off,
+    Preferred,
+    Required,
+}
+
+/// Repeated blocks grouped by [`BinaryCircuitBuilder::with_aligned_projection`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AlignedProjection {
+    /// Groups of identical blocks interleaved in the sumcheck orders. Zero
+    /// means the circuit kept the ordinary, slower to verify, layout.
+    pub groups: usize,
+    /// Blocks in those groups.
+    pub grouped_blocks: usize,
+    /// Witness slots of the grouped blocks. A key with a separated binary
+    /// witness packs these with shared low coordinates unless it falls back,
+    /// which [`BinaryCircuitBuilder::require_aligned_projection`] refuses.
+    pub grouped_slots: usize,
 }
 
 impl BinaryCircuit {
@@ -309,6 +334,29 @@ impl BinaryCircuit {
             };
             sum ^ values[index]
         })
+    }
+
+    /// The groups formed by aligned projection, or `None` if it was not
+    /// requested. Reports only the circuit; slot packing is decided when
+    /// the key is built.
+    pub fn aligned_projection(&self) -> Option<AlignedProjection> {
+        if self.alignment == Alignment::Off {
+            return None;
+        }
+        let [groups, grouped_blocks, grouped_slots] = self
+            .projection
+            .as_ref()
+            .map_or([0; 3], |plan| plan.alignment_counts());
+        Some(AlignedProjection {
+            groups,
+            grouped_blocks,
+            grouped_slots,
+        })
+    }
+
+    /// Whether building the key must fail instead of falling back.
+    pub(in crate::plonk::hinoki) fn requires_alignment(&self) -> bool {
+        self.alignment == Alignment::Required
     }
 
     /// Start building a binary circuit.
@@ -582,7 +630,7 @@ pub struct BinaryCircuitBuilder {
     owner: Arc<()>,
     shared_forms: HashMap<u64, Span, FormBuild>,
     projection_blocks: Vec<projection::Boundary>,
-    align: bool,
+    alignment: Alignment,
     fold_constants: bool,
     word_addition_budgets: [usize; 2],
     word_operands: HashMap<AffineBuilder, u32, FormBuild>,
@@ -596,13 +644,33 @@ impl BinaryCircuitBuilder {
 
     /// Group identical projection blocks in the gate and product sumchecks.
     ///
-    /// This changes the key digest and requires fresh proofs. Witness
-    /// computation and public bindings keep their original order. In a
-    /// separated witness, groups containing only binary slots also share
-    /// low coordinates in the packed commitment. Call
-    /// [`Self::projection_boundary`] around each repeatable block.
+    /// Call [`Self::projection_boundary`] around each repeatable block. Runs
+    /// of at least eight identical blocks, each with at least 64 gates and
+    /// 64 products and no incoming derived wires, are interleaved. This
+    /// changes the key digest and requires fresh proofs. With a separated
+    /// binary witness, the key also moves the witness slots of grouped
+    /// blocks to the start of the binary-only region, interleaved, so each
+    /// group shares low coordinates in the packed commitment. Witness
+    /// evaluation, slot indices and public bindings are unchanged; only the
+    /// packed addresses move.
+    ///
+    /// Either step falls back to the ordinary layout, which verifies more
+    /// slowly, when the circuit does not allow it.
+    /// [`BinaryCircuit::aligned_projection`] reports the groups formed, and
+    /// [`Self::require_aligned_projection`] turns any fallback into an error.
     pub fn with_aligned_projection(mut self) -> Self {
-        self.align = true;
+        self.alignment = Alignment::Preferred;
+        self
+    }
+
+    /// Like [`Self::with_aligned_projection`], but building the key fails
+    /// instead of falling back: when no group forms, or when the separated
+    /// witness cannot pack the grouped slots because a grouped block holds
+    /// a word-addition slot, a group is wider than the opening rows, or a
+    /// group would start at a misaligned packed address. The digest of a
+    /// key that builds is the same as with [`Self::with_aligned_projection`].
+    pub fn require_aligned_projection(mut self) -> Self {
+        self.alignment = Alignment::Required;
         self
     }
 
@@ -863,12 +931,13 @@ impl BinaryCircuitBuilder {
     /// Finish construction. All stored indices have already been checked.
     pub fn build(self) -> BinaryCircuit {
         let mut circuit = self.circuit;
+        circuit.alignment = self.alignment;
         drop(self.shared_forms);
         circuit.projected_constants = circuit.project_constants();
         if !self.projection_blocks.is_empty() {
             circuit.projection =
                 projection::Plan::compile(&circuit, self.projection_blocks).map(|mut plan| {
-                    if self.align {
+                    if self.alignment != Alignment::Off {
                         plan.align(circuit.gates.len(), circuit.products.len());
                     }
                     Arc::new(plan)

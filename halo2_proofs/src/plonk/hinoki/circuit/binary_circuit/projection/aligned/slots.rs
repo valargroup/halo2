@@ -15,18 +15,32 @@ pub(in crate::plonk::hinoki) struct SlotOrder {
 }
 
 impl Plan {
+    /// Pack grouped slots first, interleaved, from packed address `base`.
+    /// Returns why the packing does not apply, so the caller can fall back
+    /// to the original slot order or report the reason.
+    ///
+    /// The factored terminal evaluation splits each group's addresses into
+    /// a lane and a slot index. That needs every group's first address to
+    /// be a multiple of its width, and the width to fit within `rows`.
     pub(in crate::plonk::hinoki) fn slot_order(
         &self,
         rows: usize,
+        base: usize,
         binary_only: impl Fn(Range<usize>) -> bool,
-    ) -> Option<SlotOrder> {
-        let layout = self.alignment.as_ref()?;
+    ) -> Result<SlotOrder, &'static str> {
+        let layout = self
+            .alignment
+            .as_ref()
+            .ok_or("aligned projection formed no group of repeated blocks")?;
         let mut prefix = 0;
         let mut starts = Vec::new();
         for &id in &layout.groups {
             let width = layout.positions[id].width;
             if width > rows {
-                return None;
+                return Err("aligned projection group is wider than the packed rows");
+            }
+            if (base + prefix) % width != 0 {
+                return Err("aligned projection group starts at a misaligned packed address");
             }
             starts.push(prefix);
             prefix += width * self.blocks[id].slots.len();
@@ -43,7 +57,7 @@ impl Plan {
                 start
             } else {
                 if !binary_only(b.slots.clone()) {
-                    return None;
+                    return Err("aligned projection group contains a word-addition slot");
                 }
                 starts[p.group] + p.lane
             };
@@ -53,8 +67,9 @@ impl Plan {
                 stride: p.width,
             });
         }
-        assert_eq!(next, self.blocks.last()?.slots.end);
-        Some(SlotOrder { segments, prefix })
+        let end = self.blocks.last().map_or(0, |b| b.slots.end);
+        assert_eq!(next, end);
+        Ok(SlotOrder { segments, prefix })
     }
 }
 
@@ -107,7 +122,8 @@ impl Shared {
                 (lanes, high) = Table(rows, columns).split(width);
             }
             let base = address(slots.start);
-            debug_assert_eq!(base % width, 0);
+            // `Plan::slot_order` refuses any layout that breaks this.
+            assert_eq!(base % width, 0, "misaligned shared slot group");
             let mut scales = [F::ZERO; 3];
             for (scale, &lane) in t.scales.iter().zip(&lanes) {
                 for (out, &x) in scales.iter_mut().zip(scale) {
